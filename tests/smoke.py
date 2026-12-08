@@ -1,9 +1,11 @@
 """Live acceptance test. Use a disposable workspace and retain state across restart."""
 import argparse
 import hashlib
+import io
 import http.client
 import json
 import time
+import wave
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
@@ -11,6 +13,14 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 PAYLOAD = b"LINK Research synthetic smoke test fixture\n"
+
+
+def audio_fixture():
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as audio:
+        audio.setparams((1, 1, 8000, 0, "NONE", "not compressed"))
+        audio.writeframes(bytes([128]) * 80)
+    return buffer.getvalue()
 
 
 def request(base, path, status=200, method="GET", body=None, headers=None, raw=False):
@@ -46,16 +56,23 @@ def verify(base, state):
     record = request(base, f"/api/cases/{case_id}")
     assert record["title"] == state["title"]
     assert record["story"]["country"] == "Portugal"
+    assert record["story"]["category"] == "Test artifact"
+    assert record["story"]["historical_context"] == "Synthetic historical context"
+    assert record["story"]["witness_claims"] == "Synthetic claim"
+    assert record["story"]["contradictions"] == "Synthetic contradiction"
+    assert record["story"]["uncertainty_km"] == 10
     assert record["story"]["timeline"][0]["date"] == "2026-03"
     assert record["story"]["timeline"][1]["date"] == "2026-04-15"
     metadata = request(base, f"/api/evidence?case_id={case_id}")
-    assert len(metadata) == 1
-    assert metadata[0]["id"] == evidence_id
-    assert metadata[0]["sha256"] == hashlib.sha256(PAYLOAD).hexdigest()
-    assert metadata[0]["size"] == len(PAYLOAD)
-    assert metadata[0]["filename"] == "fixture.txt"
-    assert metadata[0]["provenance"] == "Locally generated test bytes."
-    assert metadata[0]["classification"] == "generated material"
+    assert len(metadata) == 2
+    meta = next(item for item in metadata if item["id"] == evidence_id)
+    assert meta["id"] == evidence_id
+    assert meta["sha256"] == hashlib.sha256(PAYLOAD).hexdigest()
+    assert meta["size"] == len(PAYLOAD)
+    assert meta["filename"] == "fixture.txt"
+    assert meta["role"] == "document"
+    assert meta["provenance"] == "Locally generated test bytes."
+    assert meta["classification"] == "generated material"
     download, headers = request(base, f"/api/evidence/{evidence_id}/download", raw=True)
     assert download == PAYLOAD
     assert headers["Content-Disposition"] == 'attachment; filename="fixture.txt"'
@@ -63,11 +80,16 @@ def verify(base, state):
     assert headers["Cross-Origin-Resource-Policy"] == "same-origin"
     assert headers["Cache-Control"] == "no-store"
     request(base, f"/api/evidence/{evidence_id}/image", 415)
+    request(base, f"/api/evidence/{evidence_id}/play", 415)
+    audio, audio_headers = request(base, f"/api/evidence/{state['audio_id']}/play", raw=True)
+    assert audio == audio_fixture() and audio_headers["Content-Type"] == "audio/wav"
     exported = request(base, f"/api/export?case_id={case_id}")
-    assert exported["schema_version"] == 2
+    assert exported["schema_version"] == 3
     assert len(exported["cases"]) == 1
     assert exported["evidence"] == metadata
     assert exported["hypotheses"][0]["title"] == "Testable hypothesis"
+    assert exported["sources"][0]["archive"] == "Synthetic archive"
+    assert exported["sources"][0]["archive_record_id"] == "TEST-001"
     assert exported["sources"][0]["event_on"] == "2007-01-01"
     assert exported["sources"][0]["captured_on"] == "2026-01-01"
     assert PAYLOAD.decode().strip() not in json.dumps(exported)
@@ -75,7 +97,7 @@ def verify(base, state):
 
 def create(base):
     health = wait_for_health(base)
-    assert health["status"] == "ok" and health["version"] == "0.1.1"
+    assert health["status"] == "ok" and health["version"] == "0.2.0"
     html, headers = request(base, "/", raw=True)
     assert b"<title>LINK Research</title>" in html
     assert "default-src 'self'" in headers["Content-Security-Policy"]
@@ -102,10 +124,14 @@ def create(base):
     story = {
         "country": "Portugal", "region": "Lisbon", "latitude": 38.7, "longitude": -9.1,
         "location_note": "Synthetic test marker.", "topic": "Synthetic test",
+        "category": "Test artifact", "uncertainty_km": 10,
+        "historical_context": "Synthetic historical context", "witness_claims": "Synthetic claim",
+        "contradictions": "Synthetic contradiction",
         "timeline": [{"date": "2026-04-15", "title": "Second event"},
                      {"date": "2026-03", "title": "First event"}],
     }
     request(base, case_url, 422, "PUT", {"title": title, "story": {"latitude": 25}})
+    request(base, case_url, 422, "PUT", {"title": title, "story": {"uncertainty_km": 10}})
     request(base, case_url, 422, "PUT", {"title": title, "story": {
         "timeline": [{"date": "2026-02-31", "title": "Impossible date"}],
     }})
@@ -119,11 +145,12 @@ def create(base):
     request(base, case_url + "/sources", 201, "POST", {
         "title": "Reserved example URL", "url": "https://example.invalid/",
         "captured_on": "2026-01-01", "event_on": "2007-01-01",
+        "archive": "Synthetic archive", "archive_record_id": "TEST-001",
     })
 
     query = urlencode({
         "filename": "../../fixture.txt", "provenance": "Locally generated test bytes.",
-        "classification": "generated material",
+        "classification": "generated material", "role": "document",
     })
     path = case_url + "/evidence?" + query
     request(base, path, 422, "POST", b"")
@@ -146,7 +173,10 @@ def create(base):
     request(base, case_url, 409, "DELETE")
     after = request(base, "/api/dashboard")["counts"]
     assert after == {key: count + 1 for key, count in before.items()}
-    return {"case_id": case["id"], "evidence_id": evidence["id"], "title": title}
+    audio_query = urlencode({"filename": "synthetic.wav", "provenance": "Synthetic audio fixture.",
+                             "classification": "generated material"})
+    audio = request(base, case_url + "/evidence?" + audio_query, 201, "POST", audio_fixture())
+    return {"case_id": case["id"], "evidence_id": evidence["id"], "audio_id": audio["id"], "title": title}
 
 
 if __name__ == "__main__":

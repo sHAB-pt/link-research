@@ -12,7 +12,7 @@ class StoryEvent(BaseModel):
     date: str = Field(pattern=r"^[0-9]{4}(?:-[0-9]{2}(?:-[0-9]{2})?)?$")
     title: ShortText = Field(min_length=1)
     description: LongText = ""
-    classification: Literal["reported", "unverified claim", "observation", "hypothesis", "generated material"] = "reported"
+    classification: Literal["reported", "unverified claim", "verified fact", "observation", "hypothesis", "generated material"] = "reported"
 
     @field_validator("date")
     @classmethod
@@ -22,6 +22,11 @@ class StoryEvent(BaseModel):
 
 
 class Story(BaseModel):
+    historical_context: LongText = ""
+    witness_claims: LongText = ""
+    contradictions: LongText = ""
+    category: ShortText = ""
+    uncertainty_km: float | None = Field(default=None, gt=0, le=10000)
     country: ShortText = ""
     region: ShortText = ""
     location_note: LongText = ""
@@ -35,6 +40,8 @@ class Story(BaseModel):
     def validate_coordinates(self):
         if (self.latitude is None) != (self.longitude is None):
             raise ValueError("Provide both coordinates or leave both blank")
+        if self.uncertainty_km is not None and self.latitude is None:
+            raise ValueError("An uncertainty radius requires coordinates")
         if self.latitude is not None and not self.location_note:
             raise ValueError("Describe what the approximate coordinates represent")
         self.timeline.sort(key=lambda event: event.date)

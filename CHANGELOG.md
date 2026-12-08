@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.0 Global Intelligence Atlas
+
+- Added the fullscreen map-first workspace with globe, flat, and interactive offline modes, country selection, markers, clustering, uncertainty, layer controls, and opt-in NASA GIBS imagery.
+- Added global metadata search, country/region/category/year filters, a selectable case-density histogram, and a contextual case panel.
+- Expanded case stories with historical context, witness claims, contradictions, local maps, location photographs, documents, and on-demand audio/video previews.
+- Migrated existing workspaces to add evidence roles and archive references while preserving originals and case records.
+
 ## v0.1.1 Earth-first exploration
 
 - Added an offline global map and timeline with country, region, and year filters.

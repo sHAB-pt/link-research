@@ -20,7 +20,8 @@ from .story import SEED_STORIES, Story
 
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
 Notes = Annotated[str, StringConstraints(strip_whitespace=True, max_length=8000)]
-Classification = Literal["observation", "unverified claim", "generated material"]
+Classification = Literal["observation", "verified fact", "unverified claim", "generated material"]
+EvidenceRole = Literal["original", "location photograph", "document"]
 TABLES = ("cases", "evidence", "hypotheses", "sources")
 SEEDS = (
     ("Jonathan Reed / LINK Artifact",
@@ -51,6 +52,8 @@ class SourceInput(BaseModel):
     notes: Notes = ""
     captured_on: date | None = None
     event_on: date | None = None
+    archive: Annotated[str, StringConstraints(strip_whitespace=True, max_length=160)] = ""
+    archive_record_id: Title | None = None
 
     @field_validator("url")
     @classmethod
@@ -98,8 +101,19 @@ def migrate(root):
             for title, summary in SEEDS:
                 db.execute("UPDATE cases SET story = ? WHERE title = ? AND summary = ?",
                            (SEED_STORIES[title].model_dump_json(), title, summary))
-            db.execute("PRAGMA user_version = 2")
-        elif version != 2:
+            version = 2
+        if version == 2:
+            db.execute("ALTER TABLE evidence ADD COLUMN role TEXT NOT NULL DEFAULT 'original'")
+            db.execute("ALTER TABLE sources ADD COLUMN archive TEXT NOT NULL DEFAULT ''")
+            db.execute("ALTER TABLE sources ADD COLUMN archive_record_id TEXT")
+            for (title, summary), category in zip(SEEDS, ("Reported encounters", "Artifacts and documents")):
+                db.execute(
+                    "UPDATE cases SET story = json_set(story, '$.category', ?) "
+                    "WHERE title = ? AND summary = ? AND coalesce(json_extract(story, '$.category'), '') = ''",
+                    (category, title, summary),
+                )
+            db.execute("PRAGMA user_version = 3")
+        elif version != 3:
             raise RuntimeError(f"Unsupported database version {version}")
 
 
@@ -140,7 +154,7 @@ def create_app(root: Path, static: Path | None = None, limit: int = 100 * 1024 *
         await anyio.to_thread.run_sync(migrate, root)
         yield
 
-    app = FastAPI(title="LINK Research", version="0.1.1", lifespan=lifespan,
+    app = FastAPI(title="LINK Research", version="0.2.0", lifespan=lifespan,
                   docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
 
@@ -155,8 +169,9 @@ def create_app(root: Path, static: Path | None = None, limit: int = 100 * 1024 *
                 return JSONResponse({"detail": "Cross-origin writes are blocked"}, status_code=403)
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+            "default-src 'self'; worker-src 'self' blob:; img-src 'self' data: blob: https://gibs.earthdata.nasa.gov; connect-src 'self' https://gibs.earthdata.nasa.gov; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
         )
         if request.scope["path"].startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
@@ -167,7 +182,7 @@ def create_app(root: Path, static: Path | None = None, limit: int = 100 * 1024 *
     def health():
         with database(root) as db:
             db.execute("SELECT id FROM cases LIMIT 1").fetchone()
-        return {"status": "ok", "version": "0.1.1", "upload_limit": limit}
+        return {"status": "ok", "version": "0.2.0", "upload_limit": limit}
 
     @app.get("/api/dashboard")
     def dashboard():
@@ -239,16 +254,16 @@ def create_app(root: Path, static: Path | None = None, limit: int = 100 * 1024 *
         with database(root) as db:
             db.execute("BEGIN IMMEDIATE")
             find(db, "cases", case_id)
-            db.execute("INSERT INTO evidence VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            db.execute("INSERT INTO evidence (id, case_id, filename, provenance, classification, sha256, size, created_at, role) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                        (record_id, str(case_id), metadata["filename"], metadata["provenance"],
-                        metadata["classification"], metadata["sha256"], metadata["size"], metadata["created_at"]))
+                        metadata["classification"], metadata["sha256"], metadata["size"], metadata["created_at"], metadata["role"]))
         return {"id": record_id, "case_id": str(case_id), **metadata}
 
     @app.post("/api/cases/{case_id}/evidence", status_code=201)
     async def upload(case_id: UUID, request: Request,
                      filename: Annotated[str, Query(min_length=1, max_length=255)],
                      provenance: Annotated[str, Query(min_length=1, max_length=4000)],
-                     classification: Classification = "unverified claim"):
+                     classification: Classification = "unverified claim", role: EvidenceRole = "original"):
         filename = re.sub(r"[\x00-\x1f\x7f]", "", filename.replace("\\", "/").rsplit("/", 1)[-1]).strip()
         if filename in {"", ".", ".."} or not provenance.strip():
             raise HTTPException(422, "A filename and provenance are required")
@@ -280,7 +295,7 @@ def create_app(root: Path, static: Path | None = None, limit: int = 100 * 1024 *
                 await anyio.to_thread.run_sync(os.fsync, file.fileno())
             with anyio.CancelScope(shield=True):
                 record = await anyio.to_thread.run_sync(save_evidence, case_id, record_id, {
-                    "filename": filename, "provenance": provenance.strip(), "classification": classification,
+                    "filename": filename, "provenance": provenance.strip(), "classification": classification, "role": role,
                     "sha256": digest.hexdigest(), "size": size, "created_at": now(),
                 })
                 recorded = True
@@ -318,6 +333,30 @@ def create_app(root: Path, static: Path | None = None, limit: int = 100 * 1024 *
             raise HTTPException(415, "This evidence file has no image preview")
         return FileResponse(path, media_type=media_type)
 
+    @app.get("/api/evidence/{record_id}/play")
+    def playable_media(record_id: UUID):
+        with database(root) as db:
+            find(db, "evidence", record_id)
+        path = root / "originals" / str(record_id)
+        try:
+            with path.open("rb") as original:
+                header = original.read(64)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "Original file is missing") from exc
+        if header.startswith(b"RIFF") and header[8:12] == b"WAVE":
+            media_type = "audio/wav"
+        elif header.startswith(b"fLaC"):
+            media_type = "audio/flac"
+        elif header.startswith(b"ID3") or (len(header) > 2 and header[0] == 255 and header[1] & 224 == 224):
+            media_type = "audio/mpeg"
+        elif header[4:8] == b"ftyp":
+            media_type = "video/mp4"
+        elif header.startswith(b"\x1a\x45\xdf\xa3") and b"webm" in header:
+            media_type = "video/webm"
+        else:
+            raise HTTPException(415, "This evidence file has no playable preview")
+        return FileResponse(path, media_type=media_type)
+
     @app.get("/api/export")
     def export(case_id: UUID | None = None):
         with database(root) as db:
@@ -325,7 +364,7 @@ def create_app(root: Path, static: Path | None = None, limit: int = 100 * 1024 *
             contents = {"cases": [find(db, "cases", case_id)] if case_id else list_rows(db, "cases")}
             for table in TABLES[1:]:
                 contents[table] = list_rows(db, table, case_id)
-        return JSONResponse({"schema_version": 2, "exported_at": now(), **contents},
+        return JSONResponse({"schema_version": 3, "exported_at": now(), **contents},
                             headers={"Content-Disposition": 'attachment; filename="link-research.json"'})
 
     if static:

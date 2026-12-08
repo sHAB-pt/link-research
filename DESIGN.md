@@ -1,5 +1,7 @@
 # Design
 
-English UI. Dark, restrained intelligence workspace inspired by Linear and professional geospatial tools, not sensational UFO graphics. Responsive sidebar, high contrast, accessible focus and keyboard navigation. Explore leads into case stories. The workspace also provides overview, evidence, hypotheses, sources, and reports. Glyph Intelligence, Geo Intelligence, Media Forensics, Correlation, AI Researcher and Knowledge Graph follow roadmap. Clear empty/loading/error states. Distinguish verified observations, unverified claims, hypotheses, generated content and analysis results using labels, not color alone. No decorative fake metrics. 21st.dev is optional; verify licenses and avoid heavy animations.
+The atlas opens on the map. A compact search and filter strip sits above the map and right-hand case context. The case-density histogram and event timeline sit below it. On small screens the case context stacks below the map.
 
-Explore is the home screen. Pair the Earth map with a filterable event timeline so cases without coordinates remain discoverable. Case pages lead with the story and distinguish the approximate location, evidence, media, sources, hypotheses and analysis, and thematic links.
+Use IBM Plex Sans for interface text and IBM Plex Mono for dates, version information, and technical metadata. The background is `#080C10`, panels `#10171F`, borders `#25313D`, and interactive accent `#38BDF8`. Use compact controls, square corners, visible focus, and minimal chrome. Existing local components draw on dashboard patterns from 21st.dev without adding a component framework.
+
+Case stories distinguish verified facts, observations, allegations, hypotheses, and generated material using explicit labels. Maps preserve unknown locations and state what approximate markers and uncertainty areas represent.

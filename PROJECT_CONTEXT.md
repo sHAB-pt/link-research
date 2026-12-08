@@ -2,13 +2,13 @@
 
 Repository: https://github.com/sHAB-pt/link-research
 
-LINK Research is an Earth-first, timeline-driven investigation workspace. Explore starts with a lightweight offline world map and the chronology of case events. Investigators can narrow the view by country, region, and time period, then open a story that connects the summary, timeline, location, evidence, media, sources, analysis, and related cases.
+LINK Research is an Earth-first, timeline-driven investigation workspace. Explore starts with an interactive globe and the chronology of case events, with an offline fallback. Investigators can narrow the view by country, region, category, and time period, then open a story that connects the summary, timeline, location, evidence, media, sources, analysis, and related cases.
 
 The research scope includes anomalous phenomena, unknown inscriptions, media, and geolocation. Reports are recorded with provenance and uncertainty. Related stories indicate a shared research topic.
 
 ## Deployment and privacy
 
-The initial target is a low-memory Bazzite laptop. Run one rootless Podman container on loopback with persistent local storage. The MVP requires no GPU, local LLM, map tiles, paid services, or telemetry. Evidence stays in the local volume.
+The initial target is a low-memory Bazzite laptop. Run one rootless Podman container on loopback with persistent local storage. The MVP requires no GPU, local LLM, paid services, or telemetry. Online satellite tiles are optional. Evidence stays in the local volume.
 
 ## Initial case stories
 
