@@ -8,7 +8,7 @@ RUN npm run build && \
       -exec sh -c 'for notice do printf "\n--- %s ---\n" "$notice"; cat "$notice"; done' sh {} + \
       > dist/assets/third-party-licenses.txt
 
-FROM docker.io/library/python:3.13-slim-bookworm
+FROM docker.io/library/python:3.15-slim-bookworm
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 LINK_DATA_DIR=/data LINK_STATIC_DIR=/app/static
 WORKDIR /app
 COPY backend/requirements.txt ./
