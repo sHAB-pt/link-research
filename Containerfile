@@ -1,4 +1,4 @@
-FROM docker.io/library/node:24-bookworm-slim AS frontend
+FROM docker.io/library/node:26-bookworm-slim AS frontend
 WORKDIR /build
 COPY frontend/package*.json ./
 RUN npm ci --no-audit --no-fund
