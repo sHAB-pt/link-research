@@ -1,0 +1,1 @@
+Read AGENTS.md, PROJECT_CONTEXT.md, ARCHITECTURE.md, DESIGN.md, and ROADMAP.md before changing the workspace. Follow the README to run the Earth-first MVP and its acceptance checks in rootless Podman. Keep original evidence and local data out of Git. Record security and functional limits accurately and obtain maintainer approval before pushing or publishing.

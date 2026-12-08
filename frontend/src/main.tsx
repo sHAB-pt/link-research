@@ -1,0 +1,387 @@
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { createRoot } from 'react-dom/client'
+import './style.css'
+import { Explore, WorldMap, place, type Case, type StoryEvent } from './explore'
+
+type Entry = {
+  id: string; case_id: string; created_at: string; title?: string; notes?: string; status?: string
+  filename?: string; provenance?: string; classification?: string; sha256?: string; size?: number
+  url?: string; captured_on?: string; event_on?: string
+}
+type Collection = 'evidence' | 'hypotheses' | 'sources'
+type Page = 'explore' | 'overview' | 'cases' | Collection | 'reports'
+type Dashboard = { counts: Record<'cases' | Collection, number>; recent_cases: Case[] }
+type Workspace = {
+  cases: Case[]; evidence: Entry[]; hypotheses: Entry[]; sources: Entry[]; dashboard: Dashboard
+  health: { status: string; version: string; upload_limit: number }
+}
+type Modal = { kind: 'case' | Collection | 'delete'; record?: Case; caseId?: string }
+
+const navigation: Record<Page, [string, string]> = {
+  explore: ['Explore', '◎'], overview: ['Overview', '⌘'], cases: ['Cases', '▤'], evidence: ['Evidence', '◇'],
+  hypotheses: ['Hypotheses', '◈'], sources: ['Sources', '↗'], reports: ['Reports', '▧'],
+}
+const planned = ['Media Forensics', 'Glyph Intelligence', 'Geo Intelligence', 'Correlation', 'AI Researcher', 'Knowledge Graph']
+const actions: Record<Collection, string> = {
+  evidence: 'Upload evidence', hypotheses: 'Add hypothesis', sources: 'Add source',
+}
+
+async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch('/api/' + path, init)
+  if (!response.ok) {
+    const { detail } = await response.json().catch(() => ({}))
+    const message = Array.isArray(detail) ? detail.map(item => item.msg).join('. ') : detail
+    throw new Error(message || `Request failed (${response.status})`)
+  }
+  return response.status === 204 ? undefined as T : response.json()
+}
+
+async function load(): Promise<Workspace> {
+  const [cases, evidence, hypotheses, sources, dashboard, health] = await Promise.all([
+    api<Case[]>('cases'), api<Entry[]>('evidence'), api<Entry[]>('hypotheses'),
+    api<Entry[]>('sources'), api<Dashboard>('dashboard'), api<Workspace['health']>('health'),
+  ])
+  return { cases, evidence, hypotheses, sources, dashboard, health }
+}
+
+function readRoute() {
+  const [section, id] = location.hash.slice(1).split('/')
+  return { page: Object.hasOwn(navigation, section) ? section as Page : 'explore' as Page, id }
+}
+
+function Badge({ children }: { children: ReactNode }) {
+  return <span className="badge">{children}</span>
+}
+
+function CaseList({ cases }: { cases: Case[] }) {
+  if (!cases.length) return <p className="empty">No cases yet. Create a case to start collecting evidence.</p>
+  return <ul className="records">{cases.map(record =>
+    <li key={record.id}><a className="case-row" href={`#cases/${record.id}`}>
+      <span><strong>{record.title}</strong>{record.summary && <small>{record.summary}</small>}</span>
+      <Badge>{record.status}</Badge><span aria-hidden="true">→</span>
+    </a></li>)}</ul>
+}
+
+function Entries({ entries, kind, cases }: { entries: Entry[]; kind: Collection; cases: Case[] }) {
+  if (!entries.length) return <p className="empty">{{
+    evidence: 'No original files have been uploaded.', hypotheses: 'No hypotheses have been recorded.',
+    sources: 'No sources have been recorded.',
+  }[kind]}</p>
+  return <ul className="records">{entries.map(entry =>
+    <li key={entry.id} className="entry">
+      <div className="entry-heading"><strong>{entry.filename || entry.title}</strong>
+        {entry.classification && <Badge>{entry.classification}</Badge>}
+        {entry.status && <Badge>{entry.status}</Badge>}
+      </div>
+      <small><a href={`#cases/${entry.case_id}`}>{cases.find(record => record.id === entry.case_id)?.title}</a>
+        {' · '}{new Date(entry.created_at).toLocaleDateString()}</small>
+      {(entry.provenance || entry.notes) && <p className="notes">{entry.provenance || entry.notes}</p>}
+      {entry.sha256 && <><p className="hash">SHA-256 <code>{entry.sha256}</code> · {entry.size?.toLocaleString()} bytes</p>
+        <a className="button secondary" href={`/api/evidence/${entry.id}/download`}>Download original</a></>}
+      {entry.url && <p><a className="external" href={entry.url} target="_blank" rel="noreferrer">{entry.url}</a></p>}
+      {entry.captured_on && <small>Captured {entry.captured_on} </small>}
+      {entry.event_on && <small>Event {entry.event_on}</small>}
+    </li>)}</ul>
+}
+
+function RecordDialog({ modal, workspace, close, saved }: {
+  modal: Modal; workspace: Workspace; close: () => void; saved: () => Promise<void>
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const { kind, record, caseId } = modal
+  const story = record?.story
+  const [timeline, setTimeline] = useState(() => (story?.timeline || []).map(event => ({
+    ...event, key: crypto.randomUUID(),
+  })))
+  function editEvent(key: string, field: keyof StoryEvent, value: string) {
+    setTimeline(entries => entries.map(event => event.key === key ? { ...event, [field]: value } : event))
+  }
+  const heading = kind === 'delete' ? 'Delete case?' : kind === 'case'
+    ? record ? 'Edit case' : 'New case' : actions[kind]
+  useEffect(() => { dialog.current?.showModal() }, [])
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const fields = new FormData(event.currentTarget)
+    const values = Object.fromEntries(fields)
+    const json = (method: string, body: object): RequestInit => ({
+      method, body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' },
+    })
+    setBusy(true)
+    setError('')
+    try {
+      if (kind === 'delete') {
+        await api(`cases/${record?.id}`, { method: 'DELETE' })
+        location.hash = 'cases'
+      } else if (kind === 'case') {
+        const { title, summary, status, latitude, longitude, ...storyFields } = values
+        const result = await api<Case>(record ? `cases/${record.id}` : 'cases', json(record ? 'PUT' : 'POST', {
+          title, summary, status, story: {
+            ...storyFields, latitude: latitude === '' ? null : Number(latitude),
+            longitude: longitude === '' ? null : Number(longitude),
+            timeline: timeline.map(({ key, ...event }) => event),
+          },
+        }))
+        location.hash = `cases/${result.id}`
+      } else {
+        const path = `cases/${caseId || values.caseId}/${kind}`
+        if (kind === 'evidence') {
+          const file = fields.get('file') as File
+          if (!file.size) throw new Error('Choose a non-empty original file.')
+          if (file.size > workspace.health.upload_limit) throw new Error('File exceeds the upload limit.')
+          const query = new URLSearchParams({
+            filename: file.name, provenance: String(values.provenance), classification: String(values.classification),
+          })
+          await api(`${path}?${query}`, { method: 'POST', body: file })
+        } else {
+          const { caseId: selectedCase, ...payload } = values
+          await api(path, json('POST', kind === 'sources'
+            ? { ...payload, captured_on: payload.captured_on || null, event_on: payload.event_on || null }
+            : payload))
+        }
+      }
+      close()
+      await saved()
+    } catch (failure) {
+      setError((failure as Error).message)
+      setBusy(false)
+    }
+  }
+
+  return <dialog ref={dialog} aria-labelledby="dialog-heading" onCancel={event => {
+    event.preventDefault()
+    if (!busy) close()
+  }}>
+    <form onSubmit={submit}>
+      <h2 id="dialog-heading">{heading}</h2>
+      {kind === 'delete' ? <p>This deletes <strong>{record?.title}</strong> and its hypotheses and sources. Cases with original evidence cannot be deleted.</p> :
+        <fieldset disabled={busy}>
+          {!caseId && kind !== 'case' && <label>Case<select name="caseId" required defaultValue="">
+            <option value="" disabled>Choose a case</option>
+            {workspace.cases.map(item => <option value={item.id} key={item.id}>{item.title}</option>)}
+          </select></label>}
+          {kind !== 'evidence' && <label>Title<input name="title" required maxLength={160} defaultValue={record?.title} /></label>}
+          {kind === 'case' && <>
+            <label>Summary<textarea name="summary" maxLength={8000} defaultValue={record?.summary} /></label>
+            <label>Status<select name="status" defaultValue={record?.status || 'open'}><option>open</option><option>closed</option></select></label>
+            <div className="date-fields">
+              <label>Country<input name="country" maxLength={160} defaultValue={story?.country} /></label>
+              <label>Region<input name="region" maxLength={160} defaultValue={story?.region} /></label>
+              <label>Approximate latitude<input name="latitude" type="number" step="any" min="-90" max="90" defaultValue={story?.latitude ?? ''} /></label>
+              <label>Approximate longitude<input name="longitude" type="number" step="any" min="-180" max="180" defaultValue={story?.longitude ?? ''} /></label>
+            </div>
+            <label>Location note<textarea name="location_note" maxLength={8000} defaultValue={story?.location_note}
+              placeholder="Explain what the marker represents and how certain it is" /></label>
+            <label>Related-case topic<input name="topic" maxLength={160} defaultValue={story?.topic}
+              placeholder="Cases with the same topic are linked" /></label>
+            <label>Analysis notes<textarea name="analysis" maxLength={8000} defaultValue={story?.analysis} /></label>
+            <div className="timeline-editor">
+              <h3>Timeline</h3>
+              {timeline.map(event => <fieldset key={event.key} className="event-editor">
+                <label>Date<input placeholder="YYYY, YYYY-MM or YYYY-MM-DD" required pattern="[0-9]{4}(-[0-9]{2}){0,2}"
+                  value={event.date} onChange={input => editEvent(event.key, 'date', input.target.value)} /></label>
+                <label>Event title<input required maxLength={160} value={event.title}
+                  onChange={input => editEvent(event.key, 'title', input.target.value)} /></label>
+                <label>Classification<select value={event.classification}
+                  onChange={input => editEvent(event.key, 'classification', input.target.value)}>
+                  {['reported', 'unverified claim', 'observation', 'hypothesis', 'generated material'].map(value => <option key={value}>{value}</option>)}
+                </select></label>
+                <label>Description<textarea maxLength={8000} value={event.description}
+                  onChange={input => editEvent(event.key, 'description', input.target.value)} /></label>
+                <button type="button" className="secondary" onClick={() => setTimeline(timeline.filter(item => item.key !== event.key))}>Remove event</button>
+              </fieldset>)}
+              <button type="button" className="secondary" disabled={timeline.length >= 50} onClick={() => setTimeline([
+                ...timeline, { key: crypto.randomUUID(), date: '', title: '', description: '', classification: 'reported' },
+              ])}>Add timeline event</button>
+            </div>
+          </>}
+          {kind === 'evidence' && <>
+            <label>Original file <small>(up to {workspace.health.upload_limit / 1048576} MiB)</small><input type="file" name="file" required /></label>
+            <label>Provenance<textarea name="provenance" required maxLength={4000} placeholder="Where the file came from and how it was obtained" /></label>
+            <label>Classification<select name="classification" defaultValue="unverified claim">
+              <option>unverified claim</option><option>observation</option><option>generated material</option>
+            </select></label>
+          </>}
+          {kind === 'hypotheses' && <label>Status<select name="status">
+            <option>proposed</option><option>under review</option><option>withdrawn</option>
+          </select></label>}
+          {kind === 'sources' && <>
+            <label>Source URL<input name="url" type="url" required /></label>
+            <div className="date-fields"><label>Capture date<input type="date" name="captured_on" /></label>
+              <label>Event date<input type="date" name="event_on" /></label></div>
+          </>}
+          {(kind === 'sources' || kind === 'hypotheses') && <label>Notes<textarea name="notes" maxLength={8000} /></label>}
+        </fieldset>}
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="form-actions"><button type="button" className="secondary" onClick={close} disabled={busy}>Cancel</button>
+        <button type="submit" className={kind === 'delete' ? 'danger' : 'primary'} disabled={busy}>
+          {busy ? 'Saving…' : kind === 'delete' ? 'Delete case' : kind === 'evidence' ? 'Upload original' : 'Save'}
+        </button></div>
+    </form>
+  </dialog>
+}
+
+function ImagePreview({ entry }: { entry: Entry }) {
+  const [shown, setShown] = useState(false)
+  const [failed, setFailed] = useState(false)
+  return <>
+    <button className="secondary" aria-expanded={shown} onClick={() => { setShown(!shown); setFailed(false) }}>
+      {shown ? 'Hide image' : 'Preview image'}
+    </button>
+    {shown && <div className="image-preview">{failed
+      ? <p role="status">Image preview unavailable. The original can still be downloaded.</p>
+      : <img src={`/api/evidence/${entry.id}/image`} alt={entry.filename || 'Evidence image'} onError={() => setFailed(true)} />}
+    </div>}
+  </>
+}
+
+function CaseStory({ record, workspace, open }: { record: Case; workspace: Workspace; open: (modal: Modal) => void }) {
+  const { story, id } = record
+  const evidence = workspace.evidence.filter(entry => entry.case_id === id)
+  const media = evidence.filter(entry => /\.(?:avif|gif|jpe?g|png|webp|tiff?|heic|mp4|mov|webm|mkv|avi|m4v|mp3|wav|flac|ogg|m4a|aac)$/i.test(entry.filename || ''))
+  const topic = story.topic.toLowerCase()
+  const related = topic ? workspace.cases.filter(item => item.id !== id && item.story.topic.toLowerCase() === topic) : []
+  return <>
+    <div className="story-grid">
+      <section className="card">
+        <div className="section-heading"><h2>Summary</h2></div>
+        <p className="entry notes">{record.summary || 'No summary has been recorded.'}</p>
+      </section>
+      <section className="card story-location">
+        <div className="section-heading"><h2>Approximate location</h2></div>
+        <div className="entry"><strong>{place(record)}</strong>
+          <p className="notes">{story.location_note || 'No location description has been recorded.'}</p>
+        </div>
+        <WorldMap cases={[record]} focus={record} />
+      </section>
+      <section className="card">
+        <div className="section-heading"><h2>Timeline</h2></div>
+        {story.timeline.length === 0 && <p className="empty">No dated events yet.</p>}
+        <ol className="time-list">{story.timeline.map((event, index) => <li key={index}>
+          <div className="event-meta"><time dateTime={event.date}>{event.date}</time><Badge>{event.classification}</Badge></div>
+          <strong>{event.title}</strong>{event.description && <p className="notes">{event.description}</p>}
+        </li>)}</ol>
+      </section>
+    </div>
+    <section className="card">
+      <div className="section-heading"><h2>Evidence</h2>
+        <button className="secondary" onClick={() => open({ kind: 'evidence', caseId: id })}>{actions.evidence}</button></div>
+      <Entries kind="evidence" entries={evidence} cases={workspace.cases} />
+    </section>
+    <section className="card">
+      <div className="section-heading"><h2>Media</h2></div>
+      {media.length ? <ul className="records">{media.map(entry =>
+        <li key={entry.id} className="entry media-row"><strong>{entry.filename}</strong> <Badge>{entry.classification}</Badge>
+          {/\.(?:png|jpe?g)$/i.test(entry.filename || '') && <ImagePreview entry={entry} />}
+          <a className="button secondary" href={`/api/evidence/${entry.id}/download`}>Download original</a>
+        </li>)}</ul> : <p className="empty">No media files have been added to the evidence.</p>}
+    </section>
+    <section className="card">
+      <div className="section-heading"><h2>Sources</h2>
+        <button className="secondary" onClick={() => open({ kind: 'sources', caseId: id })}>{actions.sources}</button></div>
+      <Entries kind="sources" entries={workspace.sources.filter(entry => entry.case_id === id)} cases={workspace.cases} />
+    </section>
+    <section className="card">
+      <div className="section-heading"><h2>Analysis</h2>
+        <button className="secondary" onClick={() => open({ kind: 'hypotheses', caseId: id })}>{actions.hypotheses}</button></div>
+      <p className="entry notes">{story.analysis || 'No analysis notes have been recorded.'}</p>
+      <div className="section-heading"><h3>Hypotheses</h3></div>
+      <Entries kind="hypotheses" entries={workspace.hypotheses.filter(entry => entry.case_id === id)} cases={workspace.cases} />
+    </section>
+    <section className="card">
+      <div className="section-heading"><h2>Related cases</h2>{story.topic && <Badge>{story.topic}</Badge>}</div>
+      {related.length ? <CaseList cases={related} /> : <p className="empty">No cases currently share this topic.</p>}
+    </section>
+  </>
+}
+
+function App() {
+  const [route, setRoute] = useState(readRoute)
+  const [workspace, setWorkspace] = useState<Workspace>()
+  const [modal, setModal] = useState<Modal>()
+  const [error, setError] = useState('')
+  async function refresh() {
+    setError('')
+    try { setWorkspace(await load()) }
+    catch (failure) { setError((failure as Error).message) }
+  }
+  useEffect(() => {
+    void refresh()
+    const update = () => setRoute(readRoute())
+    window.addEventListener('hashchange', update)
+    return () => window.removeEventListener('hashchange', update)
+  }, [])
+
+  const { page, id } = route
+  const record = workspace?.cases.find(item => item.id === id)
+  const collection = page === 'evidence' || page === 'hypotheses' || page === 'sources' ? page : undefined
+
+  return <div className="shell">
+    <a className="skip" href="#main-content" onClick={event => {
+      event.preventDefault()
+      document.getElementById('main-content')?.focus()
+    }}>Skip to content</a>
+    <aside className="sidebar">
+      <a className="brand" href="#explore"><span className="mark" aria-hidden="true">◈</span>
+        <span>LINK Research<small>Investigation workspace</small></span></a>
+      <nav aria-label="Workspace"><h2>Workspace</h2>{(Object.keys(navigation) as Page[]).map(key =>
+        <a href={`#${key}`} aria-current={page === key ? 'page' : undefined} key={key}>
+          <span aria-hidden="true">{navigation[key][1]}</span>{navigation[key][0]}
+        </a>)}</nav>
+      <section className="planned" aria-label="Planned modules"><h2>Roadmap</h2>
+        <ul>{planned.map(module => <li key={module}>{module}<small>Planned</small></li>)}</ul>
+      </section>
+      <div className="local"><span aria-hidden="true" />Local workspace</div>
+    </aside>
+    <div className="surface">
+      <header className="top"><span>Workspace <span aria-hidden="true">/</span> {navigation[page][0]}</span>
+        {workspace && <span className="version">v{workspace.health.version}</span>}</header>
+      <main id="main-content" tabIndex={-1}>
+        {error && <div className="error" role="alert">{error} <button className="secondary" onClick={() => void refresh()}>Retry</button></div>}
+        {!workspace && !error && <p role="status">Loading workspace…</p>}
+        {workspace && <>
+          <div className="page-heading"><div>
+            {page === 'cases' && id && <a className="back" href="#cases">← All cases</a>}
+            <h1>{record?.title || navigation[page][0]}</h1>
+            {page === 'explore' && <p>Explore investigations by location and time.</p>}
+            {page === 'overview' && <p>Track cases, preserve original files, and document research.</p>}
+            {record && <div className="case-summary"><Badge>{record.status}</Badge> <small>{place(record)}</small></div>}
+          </div><div className="heading-actions">
+            {(page === 'explore' || page === 'overview' || (page === 'cases' && !id)) &&
+              <button onClick={() => setModal({ kind: 'case' })}>＋ New case</button>}
+            {page === 'cases' && record && <button className="secondary" onClick={() => setModal({ kind: 'case', record })}>Edit case</button>}
+            {collection && workspace.cases.length > 0 && <button onClick={() => setModal({ kind: collection })}>{actions[collection]}</button>}
+          </div></div>
+          {page === 'explore' && <Explore cases={workspace.cases} />}
+          {page === 'overview' && <>
+            <div className="metrics">{(['cases', 'evidence', 'hypotheses', 'sources'] as const).map(key =>
+              <a className="card metric" key={key} href={`#${key}`}>
+                <span><span aria-hidden="true">{navigation[key][1]}</span>{navigation[key][0]}</span>
+                <strong>{workspace.dashboard.counts[key]}</strong>
+              </a>)}</div>
+            <section className="card"><div className="section-heading"><h2>Recent cases</h2><a href="#cases">View all →</a></div>
+              <CaseList cases={workspace.dashboard.recent_cases} /></section>
+          </>}
+          {page === 'cases' && !id && <section className="card"><CaseList cases={workspace.cases} /></section>}
+          {page === 'cases' && id && (record ? <>
+            <CaseStory record={record} workspace={workspace} open={setModal} />
+            <div className="case-actions"><a className="button secondary" href={`/api/export?case_id=${id}`}>Export case metadata</a>
+              <button className="secondary danger-text" onClick={() => setModal({ kind: 'delete', record })}>Delete case</button></div>
+          </> : <p className="empty">Case not found.</p>)}
+          {collection && <section className="card"><Entries kind={collection} entries={workspace[collection]} cases={workspace.cases} />
+            {!workspace.cases.length && <p className="empty"><a href="#cases">Create a case</a> to add records.</p>}</section>}
+          {page === 'reports' && <section className="card report">
+            <h2>Workspace export</h2>
+            <p>Download case records, hypotheses, sources, and evidence metadata including SHA-256 hashes. Original file bytes stay in local storage.</p>
+            <a className="button" href="/api/export">Download JSON</a>
+          </section>}
+          {modal && <RecordDialog modal={modal} workspace={workspace} close={() => setModal(undefined)} saved={refresh} />}
+        </>}
+      </main>
+    </div>
+  </div>
+}
+
+createRoot(document.getElementById('root')!).render(<App />)
