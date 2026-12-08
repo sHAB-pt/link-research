@@ -12,11 +12,11 @@
     "@fontsource/ibm-plex-sans": "5.3.1",
     "maplibre-gl": "5.24.1",
     "react": "19.2.7",
-    "react-dom": "19.2.7"
+    "react-dom": "19.3.1"
   },
   "devDependencies": {
     "@types/react": "19.2.17",
-    "@types/react-dom": "19.2.3",
+    "@types/react-dom": "19.3.0",
     "typescript": "5.9.3",
     "vite": "7.3.8"
   }
