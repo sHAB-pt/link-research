@@ -1,24 +1,32 @@
 # LINK Research
 
-LINK Research is a self-hosted, Earth-first investigation workspace. Explore a map and timeline, then open case stories backed by evidence, sources, and hypotheses. v0.2.0 runs on a single rootless Podman container on Bazzite/Linux.
+LINK Research is a self-hosted, Earth-first investigation workspace. Explore a map and timeline, then open case stories backed by evidence, sources, and hypotheses. v0.2.1 runs on a single rootless Podman container on Bazzite/Linux.
 
 ## Run locally
 
 From the repository root, as your normal user:
 
 ```bash
-podman build --memory=1g -t localhost/link-research:0.2.0 .
+podman build --memory=1g -t localhost/link-research:0.2.1 .
 podman run -d --name link-research \
   --memory=1g --memory-swap=1g --cpus=2 \
   --cap-drop=ALL --security-opt=no-new-privileges \
   -p 127.0.0.1:8080:8080 -v link-research-data:/data \
-  localhost/link-research:0.2.0
+  localhost/link-research:0.2.1
 curl --retry 5 --retry-all-errors -fsS http://localhost:8080/api/health
 ```
 
 Open [the workspace](http://localhost:8080). Use `podman stop link-research` and `podman start link-research` to stop and resume. The named volume keeps case records and original files across container restarts and replacements. The first run seeds two case descriptions with explicitly unverified claims and no original evidence.
 
-The workspace is single-user and unauthenticated. Keep the port bound to loopback. Anyone with access to the local workspace can read its records and files. Sources are stored as links and are fetched only if you open them in your browser. The app has no telemetry or external AI integration.
+Visitors can explore published stories and approved evidence. To create the first administrator, use the local console and choose your own password:
+
+```bash
+podman exec -it link-research python -m backend.security admin
+```
+
+Open **Sign in**, then **Administration** to provision accounts and control public exploration. Researchers can edit their own private cases, attach originals, and submit evidence. Moderators can review pending evidence. Administrators control story publication, permissions, and account settings. A separate account must review an original before it can be published. Local evidence remains in the persistent volume.
+
+The service is bound to loopback. Review the [security model](SECURITY.md) and [deployment guide](docs/DEPLOYMENT.md) before changing any network settings.
 
 ## Explore and investigate
 
@@ -30,15 +38,15 @@ Case stories include historical context, a chronological timeline, an interactiv
 
 Bundled boundaries come from [Natural Earth 1:110m Admin 0 Countries, v5.1.2](https://github.com/nvkelso/natural-earth-vector/blob/v5.1.2/geojson/ne_110m_admin_0_countries.geojson), which is [public domain](https://www.naturalearthdata.com/about/terms-of-use/). The atlas is offline by default. **Satellite (online)** opts in to [NASA GIBS Blue Marble imagery](https://nasa-gibs.github.io/gibs-api-docs/). This sends basemap tile requests for the viewed area to NASA. It does not send case records or evidence and is not time-matched to the investigation. The offline map remains available without GPU acceleration or a tile service.
 
-To upgrade from v0.1.0 or v0.1.1, back up the volume, then stop or rename the old container before running the new image with the same volume. Startup migrates the database in place and preserves existing IDs, case text, and original files.
+To upgrade from v0.1.x or v0.2.0, back up the volume, then stop or rename the old container before running the new image with the same volume. Startup migrates the database in place and preserves existing IDs, case text, and original files. Legacy records migrate as private, and bootstrap assigns legacy cases to the first administrator. Review a story before making it public.
 
 ## Foundation workflows
 
 - Create, edit, close, and delete cases. Deleting a case also deletes its hypotheses and sources. Cases with original evidence can be closed and are protected against deletion.
-- Upload a non-empty original up to 100 MiB, with provenance and a classification. The service streams it to private local storage, records its SHA-256 digest, and serves the exact bytes as an attachment. Generated material is explicitly labeled.
+- Upload a non-empty original up to 100 MiB, with provenance, classification, source URL and redistribution rights where available. The service streams it to private local storage, records its SHA-256 digest, and serves the exact bytes as an attachment. Generated material is explicitly labeled.
 - Record hypotheses and cite sources with separate capture and event dates. Overview counts come from SQLite.
 - Use Reports for a workspace JSON export or export one case from its case page. Exports include metadata, provenance, and hashes. Use a volume backup to retain original bytes.
-- The API is same-origin under `/api`. Evidence uploads use a raw request body sent to `POST /api/cases/{id}/evidence` with URL-encoded `filename`, `provenance`, `classification`, and optional `role` query fields. Access logging is disabled. Downloads use `GET /api/evidence/{id}/download`.
+- The API is same-origin under `/api`. Evidence uploads use a raw request body sent to `POST /api/cases/{id}/evidence` with URL-encoded `filename`, `provenance`, `classification`, and optional `role`, `rights`, and `source_url` query fields. Writes require an authenticated cookie and `X-Link-CSRF` from `GET /api/session`. Access logging is disabled. Downloads use `GET /api/evidence/{id}/download`.
 
 The UI uses local CSS and native controls with layout patterns from the [21st.dev sidebar collection](https://21st.dev/community/components/explore/shadcn-sidebar). Media forensics, glyph and geo intelligence, correlation, AI, and the knowledge graph are planned.
 
@@ -48,7 +56,7 @@ The UI uses local CSS and native controls with layout patterns from the [21st.de
 - Filters use event years and related cases use shared topics. The browser searches local metadata and notes. It does not index uploaded file contents.
 - Analysis is investigator-authored. Hypotheses and sources can be added and listed. Evidence deletion, automated forensics, and archive connectors are pending. Source records can already store an archive name and record ID, including AFU, NARA, and NUFORC.
 - Image and media playback is format- and browser-dependent. The service neither transcodes files nor overlays imagery on cases without coordinates.
-- The service is unauthenticated and loopback-only by design. Workspace-wide quotas and rate limiting remain pending. See [the roadmap](ROADMAP.md).
+- The service is loopback-only by default. Per-peer rate limiting is enforced in process. Workspace quotas, malware scanning, MFA, and production internet deployment remain pending. See [the roadmap](ROADMAP.md) and [audit](docs/AUDIT.md).
 
 ## Backup and restore
 
@@ -72,31 +80,16 @@ Use the run command above with `link-research-restored:/data`, a distinct contai
 
 ## Acceptance checks
 
-Run tests against a fresh disposable workspace. Use a new container and volume name if either test name is already in use.
+The integration suite creates a disposable container and generates a temporary test credential. It checks case and evidence workflows, role isolation, moderation, persistence, and legacy migrations.
 
 ```bash
-podman run -d --name link-research-smoke \
-  --memory=1g --memory-swap=1g --cpus=2 \
-  --cap-drop=ALL --security-opt=no-new-privileges \
-  -p 127.0.0.1:18080:8080 -v link-research-smoke-data:/data \
-  localhost/link-research:0.2.0
-curl --retry 5 --retry-all-errors -fsS http://localhost:18080/api/health
-state=$(mktemp)
-python3 tests/smoke.py create "$state"
-podman restart link-research-smoke
-curl --retry 5 --retry-all-errors -fsS http://localhost:18080/api/health
-python3 tests/smoke.py verify "$state"
-podman stop link-research-smoke
+sh tests/container.sh
 ```
 
-Verify the v1 and v2 database migrations separately inside the image:
-
-```bash
-podman run --rm -i --memory=1g --entrypoint python localhost/link-research:0.2.0 - < tests/migration.py
-```
-
-The smoke suite requires only Python's standard library. The image build type-checks TypeScript and generates the production SPA. See [the roadmap](ROADMAP.md) and [architecture](ARCHITECTURE.md) for implementation boundaries.
+The frontend uses Node 24. Run `npm ci`, `npm test`, and `npm run build` from `frontend/`. GitHub Actions also runs lint, dependency advisory checks, and a Git history secret scan.
 
 ## License
 
-Pending maintainer selection. AGPL-3.0 is proposed.
+Original LINK Research code is licensed under [GNU AGPL-3.0-only](LICENSE). Dependencies, fonts, map data, and optional online tiles retain their upstream terms. Evidence and media retain their own rights and are outside the project's software license. See [third-party notices](THIRD_PARTY_NOTICES.md).
+
+If you run a modified version for network users, give those users the Corresponding Source for the version they are using as required by the license. Update the app's **Source code** link to point to that source when hosting a modified build.

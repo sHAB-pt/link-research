@@ -12,6 +12,8 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
+AUTH: dict[str, str] = {}
+
 PAYLOAD = b"LINK Research synthetic smoke test fixture\n"
 
 
@@ -24,7 +26,7 @@ def audio_fixture():
 
 
 def request(base, path, status=200, method="GET", body=None, headers=None, raw=False):
-    headers = dict(headers or {})
+    headers = {**AUTH, **(headers or {})}
     if isinstance(body, dict):
         body = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
@@ -34,7 +36,8 @@ def request(base, path, status=200, method="GET", body=None, headers=None, raw=F
         response = error
     with response:
         content = response.read()
-        assert response.status == status, (path, response.status, content[:300])
+        expected = status if isinstance(status, tuple) else (status,)
+        assert response.status in expected, (path, response.status, content[:300])
         if raw:
             return content, response.headers
         return json.loads(content) if content else None
@@ -84,7 +87,7 @@ def verify(base, state):
     audio, audio_headers = request(base, f"/api/evidence/{state['audio_id']}/play", raw=True)
     assert audio == audio_fixture() and audio_headers["Content-Type"] == "audio/wav"
     exported = request(base, f"/api/export?case_id={case_id}")
-    assert exported["schema_version"] == 3
+    assert exported["schema_version"] == 4
     assert len(exported["cases"]) == 1
     assert exported["evidence"] == metadata
     assert exported["hypotheses"][0]["title"] == "Testable hypothesis"
@@ -97,7 +100,7 @@ def verify(base, state):
 
 def create(base):
     health = wait_for_health(base)
-    assert health["status"] == "ok" and health["version"] == "0.2.0"
+    assert health["status"] == "ok" and health["version"] == "0.2.1"
     html, headers = request(base, "/", raw=True)
     assert b"<title>LINK Research</title>" in html
     assert "default-src 'self'" in headers["Content-Security-Policy"]
@@ -160,6 +163,8 @@ def create(base):
     try:
         with_connection.putrequest("POST", path)
         with_connection.putheader("Content-Length", str(health["upload_limit"] + 1))
+        for key, value in AUTH.items():
+            with_connection.putheader(key, value)
         with_connection.endheaders()
         with with_connection.getresponse() as response:
             assert response.status == 413
@@ -179,13 +184,26 @@ def create(base):
     return {"case_id": case["id"], "evidence_id": evidence["id"], "audio_id": audio["id"], "title": title}
 
 
+def sign_in(base, username, password):
+    AUTH.clear()
+    response, headers = request(base, "/api/session", 200, "POST",
+                                {"username": username, "password": password}, raw=True)
+    identity = json.loads(response)
+    cookie = headers["Set-Cookie"]
+    assert "HttpOnly" in cookie and "SameSite=strict" in cookie
+    AUTH.update({"Cookie": cookie.split(";", 1)[0], "X-Link-CSRF": identity["csrf"]})
+    return identity
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=["create", "verify"])
     parser.add_argument("state", type=Path)
     parser.add_argument("--url", default="http://localhost:18080")
+    parser.add_argument("--password-file", type=Path, required=True)
     args = parser.parse_args()
     wait_for_health(args.url)
+    sign_in(args.url, "test-administrator", args.password_file.read_text().strip())
     state = create(args.url) if args.phase == "create" else json.loads(args.state.read_text())
     verify(args.url, state)
     if args.phase == "create":

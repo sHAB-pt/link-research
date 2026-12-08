@@ -1,5 +1,7 @@
 *
 !Containerfile
+!LICENSE
+!THIRD_PARTY_NOTICES.md
 !backend/
 !backend/app.py
 !backend/story.py
@@ -15,3 +17,5 @@
 !frontend/src/*.ts
 !frontend/src/*.css
 !frontend/src/countries.json
+!backend/security.py
+!backend/security.sql

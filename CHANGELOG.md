@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.1 Security foundation
+
+- Added roles and server-side authorization for anonymous exploration, private research, moderation, and administration.
+- Added Argon2id credentials, revocable sessions, CSRF, bounded request rates, audit events, and console administrator bootstrap.
+- Added scoped duplicate checking, evidence source and rights fields, moderation transitions, and private-by-default schema migration.
+- Added integration tests, CI and Dependabot, a code audit, deployment guidance, and third-party notices. Adopted AGPL-3.0-only for original code after owner approval. Evidence and media retain separate terms.
+
 ## v0.2.0 Global Intelligence Atlas
 
 - Added the fullscreen map-first workspace with globe, flat, and interactive offline modes, country selection, markers, clustering, uncertainty, layer controls, and opt-in NASA GIBS imagery.

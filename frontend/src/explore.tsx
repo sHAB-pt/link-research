@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react'
-import { AtlasMap, countryKey, countryNames, defaultLayers, type Layers } from './atlas-map'
+import { AtlasMap, countryNames, defaultLayers, type Layers } from './atlas-map'
+import { caseDensity, countryKey, inYearRange } from './atlas-filters'
 
 export type StoryEvent = { date: string; title: string; description: string; classification: string }
 export type Story = {
@@ -7,7 +8,7 @@ export type Story = {
   longitude: number | null; uncertainty_km: number | null; topic: string; analysis: string
   category: string; historical_context: string; witness_claims: string; contradictions: string; timeline: StoryEvent[]
 }
-export type Case = { id: string; title: string; summary: string; status: string; story: Story }
+export type Case = { id: string; title: string; summary: string; status: string; visibility: string; can_edit: boolean; can_upload: boolean; story: Story }
 
 export function place(record: Case) {
   return [record.story.region, record.story.country].filter(Boolean).join(', ') || 'Location unknown'
@@ -15,7 +16,6 @@ export function place(record: Case) {
 
 const initialFilter = { country: '', region: '', category: '', from: '', to: '', query: '' }
 const distinct = (items: string[]) => [...new Set(items.filter(Boolean))].sort((a, b) => a.localeCompare(b))
-const eventYear = (event: StoryEvent) => Number(event.date.slice(0, 4))
 const layerNames: Record<keyof Layers, string> = {
   boundaries: 'Country boundaries', cases: 'Case markers', uncertainty: 'Uncertainty areas', clusters: 'Cluster markers',
 }
@@ -23,16 +23,10 @@ const layerNames: Record<keyof Layers, string> = {
 function Histogram({ cases, from, to, select }: {
   cases: Case[]; from: string; to: string; select: (start: string, end: string) => void
 }) {
-  const years = cases.flatMap(record => record.story.timeline.map(eventYear))
-  if (!years.length) return <p className="empty">No dated events for the current filters.</p>
-  const start = years.reduce((a, b) => Math.min(a, b))
-  const end = years.reduce((a, b) => Math.max(a, b))
-  const width = Math.max(1, Math.ceil((end - start + 1) / 24))
-  const bins = Array.from({ length: Math.ceil((end - start + 1) / width) }, (_, index) => {
-    const low = start + index * width
-    const high = Math.min(end, low + width - 1)
-    return { low, high, count: cases.filter(record => record.story.timeline.some(event => eventYear(event) >= low && eventYear(event) <= high)).length }
-  })
+  const bins = caseDensity(cases)
+  if (!bins.length) return <p className="empty">No dated events for the current filters.</p>
+  const start = bins[0].low
+  const end = bins[bins.length - 1].high
   const max = Math.max(...bins.map(bin => bin.count))
   return <div className="histogram">
     <div className="histogram-bars">{bins.map(({ low, high, count }) => {
@@ -73,7 +67,7 @@ export function Explore({ cases, index }: { cases: Case[]; index: ReadonlyMap<st
   const invalid = (from && (Number(from) < 1 || Number(from) > 9999 || !Number.isInteger(Number(from)))) ||
     (to && (Number(to) < 1 || Number(to) > 9999 || !Number.isInteger(Number(to)))) ||
     (!!from && !!to && Number(from) > Number(to))
-  const inRange = (event: StoryEvent) => (!from || eventYear(event) >= Number(from)) && (!to || eventYear(event) <= Number(to))
+  const inRange = (event: StoryEvent) => inYearRange(event, from, to)
   const visible = invalid ? [] : base.filter(record => (!from && !to) || record.story.timeline.some(inRange))
   const dated = visible.flatMap(record => record.story.timeline.filter(inRange).map(event => ({ record, event })))
     .sort((a, b) => a.event.date.localeCompare(b.event.date))

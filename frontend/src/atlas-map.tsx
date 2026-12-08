@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { FeatureCollection, Geometry, Position } from 'geojson'
 import type { CircleLayerSpecification, GeoJSONSource, Map as GLMap } from 'maplibre-gl'
 import countries from './countries.json'
+import { countryKey } from './atlas-filters'
 import type { Case } from './explore'
 
 export type Layers = { boundaries: boolean; cases: boolean; uncertainty: boolean; clusters: boolean }
@@ -16,11 +17,6 @@ type MapProps = {
   country?: string
   onCase?: (id: string) => void
   onCountry?: (country: string) => void
-}
-
-export function countryKey(value: string) {
-  const name = value.trim().toLowerCase()
-  return ['united states of america', 'usa', 'us'].includes(name) ? 'united states' : name
 }
 
 function position(record: Case): [number, number] | null {

@@ -11,11 +11,14 @@ from uuid import UUID, uuid4
 
 import anyio
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
+from starlette.requests import ClientDisconnect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, HttpUrl, StringConstraints, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .security import COOKIE, RateLimits, audit, auth_routes, case_scope, check_csrf, evidence_scope, require, session
 from .story import SEED_STORIES, Story
 
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
@@ -33,11 +36,25 @@ SEEDS = (
 )
 
 
+Visibility = Literal["private", "public"]
+
+
+class EvidenceRights(BaseModel):
+    rights: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] = ""
+    source_url: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2083)] = ""
+
+
+class PublicationReview(BaseModel):
+    decision: Literal["approved", "rejected"]
+    note: Notes = ""
+
+
 class CaseInput(BaseModel):
     title: Title
     summary: Notes = ""
     status: Literal["open", "closed"] = "open"
     story: Story | None = None
+    visibility: Visibility | None = None
 
 
 class HypothesisInput(BaseModel):
@@ -86,6 +103,7 @@ def migrate(root):
         db.execute("PRAGMA journal_mode = WAL")
         db.execute("BEGIN IMMEDIATE")
         version = db.execute("PRAGMA user_version").fetchone()[0]
+        fresh = version == 0
         if version == 0:
             schema = Path(__file__).with_name("schema.sql").read_text()
             for statement in schema.split(";"):
@@ -112,8 +130,15 @@ def migrate(root):
                     "WHERE title = ? AND summary = ? AND coalesce(json_extract(story, '$.category'), '') = ''",
                     (category, title, summary),
                 )
-            db.execute("PRAGMA user_version = 3")
-        elif version != 3:
+            version = 3
+        if version == 3:
+            for statement in Path(__file__).with_name("security.sql").read_text().split(";"):
+                if statement.strip():
+                    db.execute(statement)
+            if fresh:
+                db.execute("UPDATE cases SET visibility='public'")
+            db.execute("PRAGMA user_version = 4")
+        elif version != 4:
             raise RuntimeError(f"Unsupported database version {version}")
 
 
@@ -139,13 +164,162 @@ def insert(db, table, values):
     return record
 
 
-def list_rows(db, table, case_id=None):
-    if case_id is None:
-        rows = db.execute(f"SELECT * FROM {table} ORDER BY created_at DESC, id")
+def actor_case(db, actor, case_id, *, write=False):
+    if write:
+        require(actor)
+    scope, values = case_scope(actor, write=write)
+    row = db.execute(f"SELECT * FROM cases WHERE id=? AND ({scope})", (str(case_id), *values)).fetchone()
+    if row is None:
+        raise HTTPException(404, "Case not found")
+    return case_response(actor, row)
+
+
+def case_response(actor, row):
+    record = serialize(row)
+    owner = record.pop("owner_id")
+    admin = actor and actor["role"] == "administrator"
+    record["can_upload"] = bool(admin or (actor and actor["id"] == owner))
+    record["can_edit"] = bool(admin or (record["can_upload"] and record["visibility"] == "private"))
+    return record
+
+
+def require_evidence_owner(db, actor, case_id):
+    record = actor_case(db, actor, case_id)
+    if not record["can_upload"]:
+        raise HTTPException(404, "Case not found")
+
+
+def evidence_response(actor, row):
+    record = dict(row)
+    owner = record.pop("case_owner", None)
+    record.pop("submitter_id", None)
+    record["can_manage"] = bool(actor and (actor["role"] == "administrator" or owner == actor["id"]))
+    if not record["can_manage"]:
+        record.pop("review_note", None)
+    return record
+
+
+def actor_evidence(db, actor, record_id, *, review=False):
+    scope, values = evidence_scope(actor, review=review)
+    row = db.execute(f"SELECT evidence.* FROM evidence JOIN cases ON case_id=cases.id "
+                     f"WHERE evidence.id=? AND ({scope})", (str(record_id), *values)).fetchone()
+    if row is None:
+        raise HTTPException(404, "Evidence not found")
+    return dict(row)
+
+
+def scoped_rows(db, actor, table, case_id=None, *, limit=None):
+    if table == "cases":
+        scope, values = case_scope(actor)
+        source = "cases"
+        ordering = "updated_at"
     else:
-        rows = db.execute(f"SELECT * FROM {table} WHERE case_id = ? ORDER BY created_at DESC, id",
-                          (str(case_id),))
-    return [serialize(row) for row in rows]
+        scope, values = evidence_scope(actor) if table == "evidence" else case_scope(actor)
+        source = f"{table} JOIN cases ON {table}.case_id=cases.id"
+        ordering = "created_at"
+        if case_id is not None:
+            scope = f"({scope}) AND cases.id=?"
+            values = (*values, str(case_id))
+    columns = f"{table}.*"
+    if table == "evidence":
+        columns += ", cases.owner_id AS case_owner"
+    sql = f"SELECT {columns} FROM {source} WHERE {scope} ORDER BY {table}.{ordering} DESC, {table}.id"
+    if limit is not None:
+        sql += " LIMIT ?"
+        values = (*values, limit)
+    rows = db.execute(sql, values)
+    if table == "cases":
+        return [case_response(actor, row) for row in rows]
+    if table == "evidence":
+        return [evidence_response(actor, row) for row in rows]
+    return [dict(row) for row in rows]
+
+
+def scoped_count(db, actor, table):
+    if table == "cases":
+        scope, values = case_scope(actor)
+        return db.execute(f"SELECT count(*) FROM cases WHERE {scope}", values).fetchone()[0]
+    scope, values = evidence_scope(actor) if table == "evidence" else case_scope(actor)
+    return db.execute(f"SELECT count(*) FROM {table} JOIN cases ON case_id=cases.id WHERE {scope}",
+                      values).fetchone()[0]
+
+
+class LimitJSON:
+    """Bound JSON before decoding, including requests without Content-Length."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] not in {"POST", "PUT", "PATCH"}:
+            return await self.app(scope, receive, send)
+        path = scope["path"]
+        if scope["method"] == "POST" and re.fullmatch(r"/api/cases/[0-9a-fA-F-]{36}/evidence", path):
+            return await self.app(scope, receive, send)
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body.extend(message.get("body", b""))
+            if len(body) > 1024 * 1024:
+                return await JSONResponse({"detail": "JSON body exceeds 1 MiB"}, status_code=413)(scope, receive, send)
+            if not message.get("more_body"):
+                break
+        sent = False
+
+        async def replay():
+            nonlocal sent
+            if sent:
+                return await receive()
+            sent = True
+            return {"type": "http.request", "body": bytes(body), "more_body": False}
+
+        await self.app(scope, replay, send)
+
+
+def source_address(value):
+    if not value:
+        return None
+    from pydantic import TypeAdapter, ValidationError
+    try:
+        url = TypeAdapter(HttpUrl).validate_python(value)
+        if url.username is not None or url.password is not None:
+            raise ValueError()
+        return str(url)
+    except (ValidationError, ValueError):
+        raise HTTPException(422, "Evidence source URL must be HTTP(S) without embedded credentials") from None
+
+
+def evidence_file(root, record_id):
+    path = root / "originals" / str(record_id)
+    if path.is_symlink() or not path.is_file():
+        raise HTTPException(404, "Original file is missing")
+    return path
+
+
+def sync_directory(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def validate_upload(suffix, header):
+    signature = bytes(header)
+    plain = signature.lstrip(b"\xef\xbb\xbf \t\n\r").lower()
+    if signature.startswith((b"MZ", b"\x7fELF", b"#!")) or plain.startswith(
+        (b"<!doctype html", b"<html", b"<script", b"<svg", b"<?xml")
+    ):
+        raise HTTPException(415, "Executable and active web content is not accepted")
+    required = {".png": b"\x89PNG\r\n\x1a\n", ".jpg": b"\xff\xd8\xff",
+                ".jpeg": b"\xff\xd8\xff", ".pdf": b"%PDF-", ".docx": b"PK\x03\x04",
+                ".odt": b"PK\x03\x04", ".wav": b"RIFF", ".flac": b"fLaC"}
+    if suffix in required and not signature.startswith(required[suffix]):
+        raise HTTPException(415, "File signature does not match the extension")
+    if suffix == ".wav" and signature[8:12] != b"WAVE":
+        raise HTTPException(415, "File signature does not match the extension")
 
 
 def create_app(root: Path, static: Path | None = None, limit: int = 100 * 1024 * 1024):
@@ -154,19 +328,60 @@ def create_app(root: Path, static: Path | None = None, limit: int = 100 * 1024 *
         await anyio.to_thread.run_sync(migrate, root)
         yield
 
-    app = FastAPI(title="LINK Research", version="0.2.0", lifespan=lifespan,
+    app = FastAPI(title="LINK Research", version="0.2.1", lifespan=lifespan,
                   docs_url=None, redoc_url=None, openapi_url=None)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
+    limits = RateLimits()
+    public_origin = os.getenv("LINK_PUBLIC_ORIGIN", "").rstrip("/")
+    if public_origin and not public_origin.startswith("https://"):
+        raise RuntimeError("LINK_PUBLIC_ORIGIN must use HTTPS")
+    trusted_hosts = ["localhost", "127.0.0.1"]
+    if public_origin:
+        from urllib.parse import urlsplit
+        parsed = urlsplit(public_origin)
+        if not parsed.hostname or parsed.path or parsed.username or parsed.query or parsed.fragment:
+            raise RuntimeError("LINK_PUBLIC_ORIGIN must be a single HTTPS origin")
+        trusted_hosts.append(parsed.hostname)
+
+    app.add_middleware(LimitJSON)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=trusted_hosts)
+    app.include_router(auth_routes(root, database, bool(public_origin) or os.getenv("LINK_SECURE_COOKIE") == "1"))
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(_request, exc):
+        detail = [{"loc": error["loc"], "msg": error["msg"]} for error in exc.errors()]
+        return JSONResponse({"detail": detail}, status_code=422)
+
+    def get_session(request):
+        with database(root) as db:
+            return session(db, request)
 
     @app.middleware("http")
     async def local_workspace(request: Request, call_next):
-        origin = request.headers.get("origin")
-        if request.method not in {"GET", "HEAD", "OPTIONS"}:
-            expected_origin = f"{request.url.scheme}://{request.headers.get('host', '')}"
-            if request.headers.get("sec-fetch-site") == "cross-site" or (
-                origin is not None and origin != expected_origin
-            ):
-                return JSONResponse({"detail": "Cross-origin writes are blocked"}, status_code=403)
+        path = request.scope["path"]
+        if path.startswith("/api/"):
+            write = request.method not in {"GET", "HEAD", "OPTIONS"}
+            login = request.method == "POST" and path == "/api/session"
+            ip = request.client.host if request.client else "local"
+            kind = "login" if login else "upload" if write and path.endswith("/evidence") else "write" if write else "read"
+            if not limits.allow(ip, kind):
+                return JSONResponse({"detail": "Request limit exceeded"}, status_code=429,
+                                    headers={"Retry-After": "60", "Cache-Control": "no-store"})
+            actor = await anyio.to_thread.run_sync(get_session, request) if request.cookies.get(COOKIE) else None
+            request.state.actor = actor
+            if write:
+                origin = request.headers.get("origin")
+                expected = public_origin or f"{request.url.scheme}://{request.headers.get('host', '')}"
+                if request.headers.get("sec-fetch-site") == "cross-site" or (origin is not None and origin != expected):
+                    return JSONResponse({"detail": "Cross-origin writes are blocked"}, status_code=403)
+                if login and request.headers.get("content-type", "").split(";", 1)[0].lower() != "application/json":
+                    return JSONResponse({"detail": "Sign-in requires JSON"}, status_code=415)
+                if not login and not actor:
+                    return JSONResponse({"detail": "Sign in to continue"}, status_code=401)
+                if not login:
+                    try:
+                        check_csrf(actor, request)
+                    except HTTPException as error:
+                        return JSONResponse({"detail": error.detail}, status_code=error.status_code)
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -182,91 +397,130 @@ def create_app(root: Path, static: Path | None = None, limit: int = 100 * 1024 *
     def health():
         with database(root) as db:
             db.execute("SELECT id FROM cases LIMIT 1").fetchone()
-        return {"status": "ok", "version": "0.2.0", "upload_limit": limit}
+        return {"status": "ok", "version": "0.2.1", "upload_limit": limit}
 
     @app.get("/api/dashboard")
-    def dashboard():
+    def dashboard(request: Request):
+        actor = request.state.actor
         with database(root) as db:
-            counts = {table: db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in TABLES}
-            recent = db.execute("SELECT * FROM cases ORDER BY updated_at DESC LIMIT 5")
-            return {"counts": counts, "recent_cases": [serialize(row) for row in recent]}
+            db.execute("BEGIN")
+            counts = {table: scoped_count(db, actor, table) for table in TABLES}
+            return {"counts": counts, "recent_cases": scoped_rows(db, actor, "cases", limit=5)}
 
     @app.get("/api/cases")
-    def cases():
+    def cases(request: Request):
         with database(root) as db:
-            return list_rows(db, "cases")
+            return scoped_rows(db, request.state.actor, "cases")
 
     @app.post("/api/cases", status_code=201)
-    def create_case(payload: CaseInput):
+    def create_case(payload: CaseInput, request: Request):
+        actor = require(request.state.actor)
+        if payload.visibility == "public":
+            require(actor, "administrator")
         with database(root) as db:
-            return serialize(insert(db, "cases", {**payload.model_dump(exclude={"story"}),
-                                                  "story": (payload.story or Story()).model_dump_json(),
-                                                  "updated_at": now()}))
+            record = insert(db, "cases", {**payload.model_dump(exclude={"story", "visibility"}),
+                                         "story": (payload.story or Story()).model_dump_json(),
+                                         "updated_at": now(), "owner_id": actor["id"],
+                                         "visibility": payload.visibility or "private"})
+            audit(db, actor, "case_created", record["id"])
+            return case_response(actor, record)
 
     @app.get("/api/cases/{case_id}")
-    def get_case(case_id: UUID):
+    def get_case(case_id: UUID, request: Request):
         with database(root) as db:
-            return find(db, "cases", case_id)
+            return actor_case(db, request.state.actor, case_id)
 
     @app.put("/api/cases/{case_id}")
-    def update_case(case_id: UUID, payload: CaseInput):
+    def update_case(case_id: UUID, payload: CaseInput, request: Request):
+        actor = require(request.state.actor)
+        if payload.visibility == "public":
+            require(actor, "administrator")
         with database(root) as db:
-            db.execute("UPDATE cases SET title=?, summary=?, status=?, updated_at=?, story=coalesce(?, story) WHERE id=?",
+            db.execute("BEGIN IMMEDIATE")
+            record = actor_case(db, actor, case_id, write=True)
+            db.execute("UPDATE cases SET title=?, summary=?, status=?, updated_at=?, story=coalesce(?, story), "
+                       "visibility=coalesce(?,visibility) WHERE id=?",
                        (payload.title, payload.summary, payload.status, now(),
-                        payload.story.model_dump_json() if payload.story else None, str(case_id)))
-            return find(db, "cases", case_id)
+                        payload.story.model_dump_json() if payload.story else None,
+                        payload.visibility, str(case_id)))
+            audit(db, actor, "case_visibility_changed" if payload.visibility and record["visibility"] != payload.visibility
+                  else "case_updated", str(case_id))
+            return actor_case(db, actor, case_id)
 
     @app.delete("/api/cases/{case_id}", status_code=204)
-    def delete_case(case_id: UUID):
+    def delete_case(case_id: UUID, request: Request):
+        actor = require(request.state.actor)
         with database(root) as db:
+            db.execute("BEGIN IMMEDIATE")
+            actor_case(db, actor, case_id, write=True)
             try:
-                deleted = db.execute("DELETE FROM cases WHERE id=?", (str(case_id),))
+                db.execute("DELETE FROM cases WHERE id=?", (str(case_id),))
             except sqlite3.IntegrityError as exc:
                 raise HTTPException(409, "Cases containing original evidence cannot be deleted") from exc
-            if deleted.rowcount == 0:
-                raise HTTPException(404, "Record not found")
+            audit(db, actor, "case_deleted", str(case_id))
 
     @app.get("/api/evidence")
     @app.get("/api/hypotheses")
     @app.get("/api/sources")
     def records(request: Request, case_id: UUID | None = None):
-        table = request.url.path.rsplit("/", 1)[-1]
+        table = request.scope["path"].rsplit("/", 1)[-1]
+        actor = request.state.actor
         with database(root) as db:
+            db.execute("BEGIN")
             if case_id is not None:
-                find(db, "cases", case_id)
-            return list_rows(db, table, case_id)
+                actor_case(db, actor, case_id)
+            return scoped_rows(db, actor, table, case_id)
+
+    def add_case_record(case_id, actor, table, payload):
+        with database(root) as db:
+            db.execute("BEGIN IMMEDIATE")
+            actor_case(db, actor, case_id, write=True)
+            record = insert(db, table, {"case_id": str(case_id), **payload.model_dump(mode="json")})
+            audit(db, actor, f"{table}_created", record["id"])
+            return record
 
     @app.post("/api/cases/{case_id}/hypotheses", status_code=201)
-    def add_hypothesis(case_id: UUID, payload: HypothesisInput):
-        with database(root) as db:
-            db.execute("BEGIN IMMEDIATE")
-            find(db, "cases", case_id)
-            return insert(db, "hypotheses", {"case_id": str(case_id), **payload.model_dump()})
+    def add_hypothesis(case_id: UUID, payload: HypothesisInput, request: Request):
+        return add_case_record(case_id, request.state.actor, "hypotheses", payload)
 
     @app.post("/api/cases/{case_id}/sources", status_code=201)
-    def add_source(case_id: UUID, payload: SourceInput):
-        with database(root) as db:
-            db.execute("BEGIN IMMEDIATE")
-            find(db, "cases", case_id)
-            return insert(db, "sources", {"case_id": str(case_id), **payload.model_dump(mode="json")})
+    def add_source(case_id: UUID, payload: SourceInput, request: Request):
+        return add_case_record(case_id, request.state.actor, "sources", payload)
 
-    def save_evidence(case_id, record_id, metadata):
+    def save_evidence(case_id, record_id, actor, metadata):
         with database(root) as db:
             db.execute("BEGIN IMMEDIATE")
-            find(db, "cases", case_id)
-            db.execute("INSERT INTO evidence (id, case_id, filename, provenance, classification, sha256, size, created_at, role) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                       (record_id, str(case_id), metadata["filename"], metadata["provenance"],
-                        metadata["classification"], metadata["sha256"], metadata["size"], metadata["created_at"], metadata["role"]))
-        return {"id": record_id, "case_id": str(case_id), **metadata}
+            require_evidence_owner(db, actor, case_id)
+            existing = db.execute("SELECT id FROM evidence WHERE case_id=? AND sha256=?",
+                                  (str(case_id), metadata["sha256"])).fetchone()
+            if existing:
+                raise HTTPException(409, "This case already contains an original with the same SHA-256")
+            fields = {"id": record_id, "case_id": str(case_id), "submitter_id": actor["id"], **metadata}
+            names = ", ".join(fields)
+            slots = ", ".join("?" for _ in fields)
+            db.execute(f"INSERT INTO evidence ({names}) VALUES ({slots})", tuple(fields.values()))
+            audit(db, actor, "evidence_uploaded", record_id)
+        return evidence_response(actor, {**fields, "case_owner": actor["id"]})
 
     @app.post("/api/cases/{case_id}/evidence", status_code=201)
     async def upload(case_id: UUID, request: Request,
                      filename: Annotated[str, Query(min_length=1, max_length=255)],
                      provenance: Annotated[str, Query(min_length=1, max_length=4000)],
-                     classification: Classification = "unverified claim", role: EvidenceRole = "original"):
+                     classification: Classification = "unverified claim", role: EvidenceRole = "original",
+                     source_url: Annotated[str, Query(max_length=2083)] = "",
+                     rights: Annotated[str, Query(max_length=2000)] = ""):
+        actor = require(request.state.actor)
+        source_url = source_address(source_url)
+        rights = rights.strip()
         filename = re.sub(r"[\x00-\x1f\x7f]", "", filename.replace("\\", "/").rsplit("/", 1)[-1]).strip()
         if filename in {"", ".", ".."} or not provenance.strip():
             raise HTTPException(422, "A filename and provenance are required")
+        suffix = Path(filename).suffix.lower()
+        allowed = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".tif", ".tiff", ".heic", ".avif",
+                   ".txt", ".pdf", ".csv", ".docx", ".odt", ".rtf", ".mp4", ".m4v", ".mov",
+                   ".webm", ".mkv", ".avi", ".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".bin"}
+        if suffix not in allowed:
+            raise HTTPException(415, "Unsupported evidence file extension")
         length = request.headers.get("content-length")
         if length is not None and int(length) > limit:
             raise HTTPException(413, "File exceeds upload limit")
@@ -277,48 +531,126 @@ def create_app(root: Path, static: Path | None = None, limit: int = 100 * 1024 *
 
         def check_case():
             with database(root) as db:
-                find(db, "cases", case_id)
+                require_evidence_owner(db, actor, case_id)
 
         await anyio.to_thread.run_sync(check_case)
         recorded = False
         try:
-            async with await anyio.open_file(path, "xb") as file:
-                async for chunk in request.stream():
-                    size += len(chunk)
-                    if size > limit:
-                        raise HTTPException(413, "File exceeds upload limit")
-                    digest.update(chunk)
-                    await file.write(chunk)
-                if size == 0:
-                    raise HTTPException(422, "File is empty")
-                await file.flush()
-                await anyio.to_thread.run_sync(os.fsync, file.fileno())
+            header = bytearray()
+            with anyio.fail_after(120):
+                async with await anyio.open_file(path, "xb") as file:
+                    async for chunk in request.stream():
+                        size += len(chunk)
+                        if size > limit:
+                            raise HTTPException(413, "File exceeds upload limit")
+                        if len(header) < 512:
+                            header.extend(chunk[:512 - len(header)])
+                        digest.update(chunk)
+                        await file.write(chunk)
+                    if size == 0:
+                        raise HTTPException(422, "File is empty")
+                    validate_upload(suffix, header)
+                    await file.flush()
+                    await anyio.to_thread.run_sync(os.fsync, file.fileno())
+                await anyio.to_thread.run_sync(sync_directory, path.parent)
             with anyio.CancelScope(shield=True):
-                record = await anyio.to_thread.run_sync(save_evidence, case_id, record_id, {
+                record = await anyio.to_thread.run_sync(save_evidence, case_id, record_id, actor, {
                     "filename": filename, "provenance": provenance.strip(), "classification": classification, "role": role,
                     "sha256": digest.hexdigest(), "size": size, "created_at": now(),
+                    "source_url": source_url, "rights": rights, "publication": "private", "review_note": "",
                 })
                 recorded = True
             return record
+        except TimeoutError:
+            raise HTTPException(408, "Upload timed out") from None
+        except ClientDisconnect:
+            raise HTTPException(400, "Upload interrupted") from None
         finally:
             if not recorded:
                 with anyio.CancelScope(shield=True):
                     await anyio.to_thread.run_sync(lambda: path.unlink(missing_ok=True))
 
-    @app.get("/api/evidence/{record_id}/download")
-    def download(record_id: UUID):
+    @app.get("/api/moderation")
+    def moderation(request: Request):
+        require(request.state.actor, "moderator", "administrator")
         with database(root) as db:
-            record = find(db, "evidence", record_id)
-        path = root / "originals" / str(record_id)
-        if not path.is_file():
-            raise HTTPException(404, "Original file is missing")
+            return [dict(row) for row in db.execute(
+                "SELECT evidence.*, cases.title AS case_title FROM evidence JOIN cases ON cases.id=case_id "
+                "WHERE publication='pending' ORDER BY evidence.created_at LIMIT 200"
+            )]
+
+    @app.put("/api/evidence/{record_id}/rights")
+    def update_rights(record_id: UUID, payload: EvidenceRights, request: Request):
+        actor = require(request.state.actor)
+        url = source_address(payload.source_url)
+        with database(root) as db:
+            db.execute("BEGIN IMMEDIATE")
+            record = actor_evidence(db, actor, record_id)
+            require_evidence_owner(db, actor, record["case_id"])
+            if record["publication"] not in {"private", "rejected"}:
+                raise HTTPException(409, "Withdraw the submission before editing its rights")
+            db.execute("UPDATE evidence SET rights=?, source_url=? WHERE id=?",
+                       (payload.rights, url, str(record_id)))
+            audit(db, actor, "evidence_rights_updated", str(record_id))
+        return {"rights": payload.rights, "source_url": url}
+
+    @app.post("/api/evidence/{record_id}/submit")
+    def submit_evidence(record_id: UUID, request: Request):
+        actor = require(request.state.actor)
+        with database(root) as db:
+            db.execute("BEGIN IMMEDIATE")
+            record = actor_evidence(db, actor, record_id)
+            require_evidence_owner(db, actor, record["case_id"])
+            if not record["rights"]:
+                raise HTTPException(422, "Describe the license or permission to redistribute before submitting")
+            if record["publication"] not in {"private", "rejected"}:
+                raise HTTPException(409, "Only private or rejected evidence can be submitted")
+            db.execute("UPDATE evidence SET publication='pending', review_note='' WHERE id=?", (str(record_id),))
+            audit(db, actor, "evidence_submitted", str(record_id))
+        return {"publication": "pending"}
+
+    @app.post("/api/evidence/{record_id}/review")
+    def review_evidence(record_id: UUID, payload: PublicationReview, request: Request):
+        actor = require(request.state.actor, "moderator", "administrator")
+        with database(root) as db:
+            db.execute("BEGIN IMMEDIATE")
+            record = actor_evidence(db, actor, record_id, review=True)
+            if record["publication"] != "pending":
+                raise HTTPException(409, "Only pending evidence can be reviewed")
+            if record["submitter_id"] == actor["id"]:
+                raise HTTPException(403, "A different account must review this evidence")
+            if payload.decision == "rejected" and not payload.note:
+                raise HTTPException(422, "Provide a reason for rejection")
+            db.execute("UPDATE evidence SET publication=?, review_note=? WHERE id=?",
+                       (payload.decision, payload.note, str(record_id)))
+            audit(db, actor, f"evidence_{payload.decision}", str(record_id))
+        return {"publication": payload.decision}
+
+    @app.post("/api/evidence/{record_id}/withdraw")
+    def withdraw_evidence(record_id: UUID, request: Request):
+        actor = require(request.state.actor)
+        with database(root) as db:
+            db.execute("BEGIN IMMEDIATE")
+            record = actor_evidence(db, actor, record_id, review=True)
+            case = find(db, "cases", record["case_id"])
+            if actor["role"] != "administrator" and case["owner_id"] != actor["id"]:
+                raise HTTPException(404, "Evidence not found")
+            db.execute("UPDATE evidence SET publication='private', review_note='' WHERE id=?", (str(record_id),))
+            audit(db, actor, "evidence_withdrawn", str(record_id))
+        return {"publication": "private"}
+
+    @app.get("/api/evidence/{record_id}/download")
+    def download(record_id: UUID, request: Request):
+        with database(root) as db:
+            record = actor_evidence(db, request.state.actor, record_id, review=True)
+        path = evidence_file(root, record_id)
         return FileResponse(path, filename=record["filename"], media_type="application/octet-stream")
 
     @app.get("/api/evidence/{record_id}/image")
-    def image_preview(record_id: UUID):
+    def image_preview(record_id: UUID, request: Request):
         with database(root) as db:
-            find(db, "evidence", record_id)
-        path = root / "originals" / str(record_id)
+            actor_evidence(db, request.state.actor, record_id, review=True)
+        path = evidence_file(root, record_id)
         try:
             with path.open("rb") as original:
                 header = original.read(12)
@@ -334,10 +666,10 @@ def create_app(root: Path, static: Path | None = None, limit: int = 100 * 1024 *
         return FileResponse(path, media_type=media_type)
 
     @app.get("/api/evidence/{record_id}/play")
-    def playable_media(record_id: UUID):
+    def playable_media(record_id: UUID, request: Request):
         with database(root) as db:
-            find(db, "evidence", record_id)
-        path = root / "originals" / str(record_id)
+            actor_evidence(db, request.state.actor, record_id, review=True)
+        path = evidence_file(root, record_id)
         try:
             with path.open("rb") as original:
                 header = original.read(64)
@@ -358,13 +690,14 @@ def create_app(root: Path, static: Path | None = None, limit: int = 100 * 1024 *
         return FileResponse(path, media_type=media_type)
 
     @app.get("/api/export")
-    def export(case_id: UUID | None = None):
+    def export(request: Request, case_id: UUID | None = None):
+        actor = require(request.state.actor)
         with database(root) as db:
             db.execute("BEGIN")
-            contents = {"cases": [find(db, "cases", case_id)] if case_id else list_rows(db, "cases")}
+            contents = {"cases": [actor_case(db, actor, case_id)] if case_id else scoped_rows(db, actor, "cases")}
             for table in TABLES[1:]:
-                contents[table] = list_rows(db, table, case_id)
-        return JSONResponse({"schema_version": 3, "exported_at": now(), **contents},
+                contents[table] = scoped_rows(db, actor, table, case_id)
+        return JSONResponse({"schema_version": 4, "exported_at": now(), **contents},
                             headers={"Content-Disposition": 'attachment; filename="link-research.json"'})
 
     if static:

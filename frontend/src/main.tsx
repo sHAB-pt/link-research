@@ -6,15 +6,16 @@ import '@fontsource/ibm-plex-mono/latin-400.css'
 import 'maplibre-gl/dist/maplibre-gl.css'
 import './style.css'
 import { AtlasMap } from './atlas-map'
+import { AccountPage, Administration, Moderation, api, jsonRequest, setSessionCsrf, type Session } from './access'
 import { Explore, place, type Case, type StoryEvent } from './explore'
 
 type Entry = {
   id: string; case_id: string; created_at: string; title?: string; notes?: string; status?: string
   filename?: string; provenance?: string; classification?: string; sha256?: string; size?: number
-  role?: string; archive?: string; archive_record_id?: string; url?: string; captured_on?: string; event_on?: string
+  can_manage?: boolean; publication?: string; rights?: string; source_url?: string; review_note?: string; role?: string; archive?: string; archive_record_id?: string; url?: string; captured_on?: string; event_on?: string
 }
 type Collection = 'evidence' | 'hypotheses' | 'sources'
-type Page = 'explore' | 'overview' | 'cases' | Collection | 'reports'
+type Page = 'explore' | 'overview' | 'cases' | Collection | 'reports' | 'account' | 'moderation' | 'admin'
 type Dashboard = { counts: Record<'cases' | Collection, number>; recent_cases: Case[] }
 type Workspace = {
   cases: Case[]; evidence: Entry[]; hypotheses: Entry[]; sources: Entry[]; dashboard: Dashboard
@@ -24,21 +25,11 @@ type Modal = { kind: 'case' | Collection | 'delete'; record?: Case; caseId?: str
 
 const navigation: Record<Page, [string, string]> = {
   explore: ['Explore', '◎'], overview: ['Overview', '⌘'], cases: ['Cases', '▤'], evidence: ['Evidence', '◇'],
-  hypotheses: ['Hypotheses', '◈'], sources: ['Sources', '↗'], reports: ['Reports', '▧'],
+  hypotheses: ['Hypotheses', '◈'], sources: ['Sources', '↗'], reports: ['Reports', '▧'], account: ['Account', ''], moderation: ['Moderation', ''], admin: ['Administration', ''],
 }
 const planned = ['Media Forensics', 'Glyph Intelligence', 'Geo Intelligence', 'Correlation', 'AI Researcher', 'Knowledge Graph']
 const actions: Record<Collection, string> = {
   evidence: 'Upload evidence', hypotheses: 'Add hypothesis', sources: 'Add source',
-}
-
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch('/api/' + path, init)
-  if (!response.ok) {
-    const { detail } = await response.json().catch(() => ({}))
-    const message = Array.isArray(detail) ? detail.map(item => item.msg).join('. ') : detail
-    throw new Error(message || `Request failed (${response.status})`)
-  }
-  return response.status === 204 ? undefined as T : response.json()
 }
 
 async function load(): Promise<Workspace> {
@@ -59,7 +50,7 @@ function Badge({ children }: { children: ReactNode }) {
 }
 
 function CaseList({ cases }: { cases: Case[] }) {
-  if (!cases.length) return <p className="empty">No cases yet. Create a case to start collecting evidence.</p>
+  if (!cases.length) return <p className="empty">No cases are visible.</p>
   return <ul className="records">{cases.map(record =>
     <li key={record.id}><a className="case-row" href={`#cases/${record.id}`}>
       <span><strong>{record.title}</strong>{record.summary && <small>{record.summary}</small>}</span>
@@ -67,7 +58,38 @@ function CaseList({ cases }: { cases: Case[] }) {
     </a></li>)}</ul>
 }
 
-function Entries({ entries, kind, cases }: { entries: Entry[]; kind: Collection; cases: Case[] }) {
+function EvidenceControls({ entry, saved }: { entry: Entry; saved: () => Promise<void> }) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const editable = entry.publication === 'private' || entry.publication === 'rejected'
+  async function change(action: 'submit' | 'withdraw' | 'rights', event?: FormEvent<HTMLFormElement>) {
+    event?.preventDefault()
+    const payload = event && Object.fromEntries(new FormData(event.currentTarget))
+    setBusy(true)
+    setError('')
+    try {
+      await api(`evidence/${entry.id}/${action}`, payload ? jsonRequest('PUT', payload) : { method: 'POST' })
+      await saved()
+    } catch (failure) { setError((failure as Error).message) }
+    finally { setBusy(false) }
+  }
+  return <div className="access-form">
+    {entry.review_note && <p className="notes">Review note: {entry.review_note}</p>}
+    {editable ? <>
+      <details><summary>Edit source and redistribution rights</summary>
+        <form className="access-form" onSubmit={event => void change('rights', event)}>
+          <label>Source URL<input type="url" name="source_url" maxLength={2083} defaultValue={entry.source_url} /></label>
+          <label>License or permission<textarea name="rights" maxLength={2000} defaultValue={entry.rights} /></label>
+          <button className="secondary" disabled={busy}>Save rights</button>
+        </form>
+      </details>
+      <button className="secondary" disabled={busy || !entry.rights} onClick={() => void change('submit')}>Submit for review</button>
+    </> : <button className="secondary" disabled={busy} onClick={() => void change('withdraw')}>Withdraw to private</button>}
+    {error && <p role="alert" className="error">{error}</p>}
+  </div>
+}
+
+function Entries({ entries, kind, cases, saved }: { entries: Entry[]; kind: Collection; cases: Case[]; saved?: () => Promise<void> }) {
   if (!entries.length) return <p className="empty">{{
     evidence: 'No original files have been uploaded.', hypotheses: 'No hypotheses have been recorded.',
     sources: 'No sources have been recorded.',
@@ -77,12 +99,16 @@ function Entries({ entries, kind, cases }: { entries: Entry[]; kind: Collection;
       <div className="entry-heading"><strong>{entry.filename || entry.title}</strong>
         {entry.classification && <Badge>{entry.classification}</Badge>}
         {entry.status && <Badge>{entry.status}</Badge>}
+        {entry.publication && <Badge>{entry.publication}</Badge>}
       </div>
       <small><a href={`#cases/${entry.case_id}`}>{cases.find(record => record.id === entry.case_id)?.title}</a>
         {' · '}{new Date(entry.created_at).toLocaleDateString()}</small>
       {(entry.provenance || entry.notes) && <p className="notes">{entry.provenance || entry.notes}</p>}
       {entry.sha256 && <><p className="hash">SHA-256 <code>{entry.sha256}</code> · {entry.size?.toLocaleString()} bytes</p>
         <a className="button secondary" href={`/api/evidence/${entry.id}/download`}>Download original</a></>}
+      {entry.rights && <p className="notes"><strong>Redistribution basis</strong> {entry.rights}</p>}
+      {entry.source_url && <p><a href={entry.source_url} target="_blank" rel="noreferrer">Evidence source</a></p>}
+      {entry.can_manage && saved && <EvidenceControls entry={entry} saved={saved} />}
       {entry.url && <p><a className="external" href={entry.url} target="_blank" rel="noreferrer">{entry.url}</a></p>}
       {entry.archive && <p><small>{entry.archive}{entry.archive_record_id && ` · ${entry.archive_record_id}`}</small></p>}
       {entry.captured_on && <small>Captured {entry.captured_on} </small>}
@@ -90,8 +116,8 @@ function Entries({ entries, kind, cases }: { entries: Entry[]; kind: Collection;
     </li>)}</ul>
 }
 
-function RecordDialog({ modal, workspace, close, saved }: {
-  modal: Modal; workspace: Workspace; close: () => void; saved: () => Promise<void>
+function RecordDialog({ modal, workspace, close, saved, administrator }: {
+  modal: Modal; workspace: Workspace; close: () => void; saved: () => Promise<void>; administrator: boolean
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [busy, setBusy] = useState(false)
@@ -122,9 +148,9 @@ function RecordDialog({ modal, workspace, close, saved }: {
         await api(`cases/${record?.id}`, { method: 'DELETE' })
         location.hash = 'cases'
       } else if (kind === 'case') {
-        const { title, summary, status, latitude, longitude, uncertainty_km, ...storyFields } = values
+        const { title, summary, status, visibility, latitude, longitude, uncertainty_km, ...storyFields } = values
         const result = await api<Case>(record ? `cases/${record.id}` : 'cases', json(record ? 'PUT' : 'POST', {
-          title, summary, status, story: {
+          title, summary, status, visibility, story: {
             ...storyFields, latitude: latitude === '' ? null : Number(latitude),
             longitude: longitude === '' ? null : Number(longitude),
             uncertainty_km: uncertainty_km === '' ? null : Number(uncertainty_km),
@@ -140,6 +166,7 @@ function RecordDialog({ modal, workspace, close, saved }: {
           if (file.size > workspace.health.upload_limit) throw new Error('File exceeds the upload limit.')
           const query = new URLSearchParams({
             filename: file.name, provenance: String(values.provenance), classification: String(values.classification), role: String(values.role),
+            source_url: String(values.source_url), rights: String(values.rights),
           })
           await api(`${path}?${query}`, { method: 'POST', body: file })
         } else {
@@ -167,11 +194,14 @@ function RecordDialog({ modal, workspace, close, saved }: {
         <fieldset disabled={busy}>
           {!caseId && kind !== 'case' && <label>Case<select name="caseId" required defaultValue="">
             <option value="" disabled>Choose a case</option>
-            {workspace.cases.map(item => <option value={item.id} key={item.id}>{item.title}</option>)}
+            {workspace.cases.filter(item => kind === 'evidence' ? item.can_upload : item.can_edit).map(item => <option value={item.id} key={item.id}>{item.title}</option>)}
           </select></label>}
           {kind !== 'evidence' && <label>Title<input name="title" required maxLength={160} defaultValue={record?.title} /></label>}
           {kind === 'case' && <>
             <label>Summary<textarea name="summary" maxLength={8000} defaultValue={record?.summary} /></label>
+            {administrator && <label>Story visibility<select name="visibility" defaultValue={record?.visibility || 'private'}>
+              <option value="private">Private</option><option value="public">Public story and research notes</option>
+            </select></label>}
             <label>Category<input name="category" maxLength={160} defaultValue={story?.category} /></label>
             <label>Historical context<textarea name="historical_context" maxLength={8000} defaultValue={story?.historical_context} /></label>
             <label>Witness claims<textarea name="witness_claims" maxLength={8000} defaultValue={story?.witness_claims} /></label>
@@ -212,6 +242,8 @@ function RecordDialog({ modal, workspace, close, saved }: {
           {kind === 'evidence' && <>
             <label>Original file <small>(up to {workspace.health.upload_limit / 1048576} MiB)</small><input type="file" name="file" required /></label>
             <label>Provenance<textarea name="provenance" required maxLength={4000} placeholder="Where the file came from and how it was obtained" /></label>
+            <label>Source URL (optional)<input type="url" name="source_url" maxLength={2083} /></label>
+            <label>License or permission (required for review)<textarea name="rights" maxLength={2000} /></label>
             <label>Evidence role<select name="role"><option>original</option><option>location photograph</option><option>document</option></select></label>
             <label>Classification<select name="classification" defaultValue="unverified claim">
               <option>unverified claim</option><option>observation</option><option>verified fact</option><option>generated material</option>
@@ -273,7 +305,7 @@ function MediaPlayer({ entry }: { entry: Entry }) {
   </>
 }
 
-function CaseStory({ record, workspace, open }: { record: Case; workspace: Workspace; open: (modal: Modal) => void }) {
+function CaseStory({ record, workspace, open, saved }: { record: Case; workspace: Workspace; open: (modal: Modal) => void; saved: () => Promise<void> }) {
   const { story, id } = record
   const evidence = workspace.evidence.filter(entry => entry.case_id === id)
   const media = evidence.filter(entry => /\.(?:avif|gif|jpe?g|png|webp|tiff?|heic|mp4|mov|webm|mkv|avi|m4v|mp3|wav|flac|ogg|m4a|aac)$/i.test(entry.filename || ''))
@@ -314,8 +346,8 @@ function CaseStory({ record, workspace, open }: { record: Case; workspace: Works
     </section>
     <section className="card">
       <div className="section-heading"><h2>Original evidence</h2>
-        <button className="secondary" onClick={() => open({ kind: 'evidence', caseId: id })}>{actions.evidence}</button></div>
-      <Entries kind="evidence" entries={evidence} cases={workspace.cases} />
+        {record.can_upload && <button className="secondary" onClick={() => open({ kind: 'evidence', caseId: id })}>{actions.evidence}</button>}</div>
+      <Entries kind="evidence" entries={evidence} cases={workspace.cases} saved={saved} />
     </section>
     <section className="card">
       <div className="section-heading"><h2>Location photographs</h2></div>
@@ -336,13 +368,13 @@ function CaseStory({ record, workspace, open }: { record: Case; workspace: Works
     </section>
     <section className="card">
       <div className="section-heading"><h2>Documents and sources</h2>
-        <button className="secondary" onClick={() => open({ kind: 'sources', caseId: id })}>{actions.sources}</button></div>
+        {record.can_edit && <button className="secondary" onClick={() => open({ kind: 'sources', caseId: id })}>{actions.sources}</button>}</div>
       {documents.length > 0 && <Entries kind="evidence" entries={documents} cases={workspace.cases} />}
       <Entries kind="sources" entries={workspace.sources.filter(entry => entry.case_id === id)} cases={workspace.cases} />
     </section>
     <section className="card">
       <div className="section-heading"><h2>Analysis</h2>
-        <button className="secondary" onClick={() => open({ kind: 'hypotheses', caseId: id })}>{actions.hypotheses}</button></div>
+        {record.can_edit && <button className="secondary" onClick={() => open({ kind: 'hypotheses', caseId: id })}>{actions.hypotheses}</button>}</div>
       <p className="entry notes">{story.analysis || 'No analysis notes have been recorded.'}</p>
       <div className="section-heading"><h3>Hypotheses</h3></div>
       <Entries kind="hypotheses" entries={workspace.hypotheses.filter(entry => entry.case_id === id)} cases={workspace.cases} />
@@ -357,12 +389,23 @@ function CaseStory({ record, workspace, open }: { record: Case; workspace: Works
 function App() {
   const [route, setRoute] = useState(readRoute)
   const [workspace, setWorkspace] = useState<Workspace>()
+  const [session, setSession] = useState<Session>({ role: 'visitor' })
   const [modal, setModal] = useState<Modal>()
   const [error, setError] = useState('')
+  const refreshEpoch = useRef(0)
   async function refresh() {
+    const epoch = ++refreshEpoch.current
     setError('')
-    try { setWorkspace(await load()) }
-    catch (failure) { setError((failure as Error).message) }
+    try {
+      const current = await api<Session>('session')
+      if (epoch !== refreshEpoch.current) return
+      setSessionCsrf(current)
+      setSession(current)
+      const loaded = await load()
+      if (epoch === refreshEpoch.current) setWorkspace(loaded)
+    } catch (failure) {
+      if (epoch === refreshEpoch.current) setError((failure as Error).message)
+    }
   }
   useEffect(() => {
     void refresh()
@@ -370,6 +413,14 @@ function App() {
     window.addEventListener('hashchange', update)
     return () => window.removeEventListener('hashchange', update)
   }, [])
+
+  function accessChanged() {
+    setWorkspace(undefined)
+    setSessionCsrf({ role: 'visitor' })
+    setSession({ role: 'visitor' })
+    setModal(undefined)
+    void refresh()
+  }
 
   const searchIndex = useMemo(() => {
     const index = new Map<string, string>()
@@ -381,6 +432,9 @@ function App() {
   }, [workspace])
   const { page, id } = route
   const record = workspace?.cases.find(item => item.id === id)
+  const signedIn = session.role !== 'visitor'
+  const administrator = session.role === 'administrator'
+  const review = administrator || session.role === 'moderator'
   const collection = page === 'evidence' || page === 'hypotheses' || page === 'sources' ? page : undefined
 
   return <div className={page === 'explore' ? 'shell atlas-shell' : 'shell'}>
@@ -391,10 +445,14 @@ function App() {
     <aside className="sidebar">
       <a className="brand" href="#explore"><span className="mark" aria-hidden="true">◈</span>
         <span>LINK Research</span></a>
-      <nav aria-label="Workspace"><h2>Workspace</h2>{(Object.keys(navigation) as Page[]).map(key =>
+      <nav aria-label="Workspace"><h2>Workspace</h2>{(Object.keys(navigation) as Page[]).filter(key =>
+        (key !== 'admin' || administrator) && (key !== 'moderation' || review) && (key !== 'reports' || signedIn)
+      ).map(key =>
         <a href={`#${key}`} aria-current={page === key ? 'page' : undefined} key={key}>
           <span aria-hidden="true">{navigation[key][1]}</span>{navigation[key][0]}
-        </a>)}</nav>
+        </a>)}
+        <a href="https://github.com/sHAB-pt/link-research" target="_blank" rel="noreferrer">Source code</a>
+      </nav>
       <section className="planned" aria-label="Planned modules"><h2>Roadmap</h2>
         <ul>{planned.map(module => <li key={module}>{module}<small>Planned</small></li>)}</ul>
       </section>
@@ -411,12 +469,12 @@ function App() {
             {page === 'cases' && id && <a className="back" href="#cases">← All cases</a>}
             <h1>{record?.title || navigation[page][0]}</h1>
             {page === 'overview' && <p>Track cases, preserve original files, and document research.</p>}
-            {record && <div className="case-summary"><Badge>{record.status}</Badge> <small>{place(record)}</small></div>}
+            {record && <div className="case-summary"><Badge>{record.status}</Badge> <Badge>{record.visibility}</Badge> <small>{place(record)}</small></div>}
           </div><div className="heading-actions">
-            {(page === 'explore' || page === 'overview' || (page === 'cases' && !id)) &&
+            {signedIn && (page === 'explore' || page === 'overview' || (page === 'cases' && !id)) &&
               <button onClick={() => setModal({ kind: 'case' })}>＋ New case</button>}
-            {page === 'cases' && record && <button className="secondary" onClick={() => setModal({ kind: 'case', record })}>Edit case</button>}
-            {collection && workspace.cases.length > 0 && <button onClick={() => setModal({ kind: collection })}>{actions[collection]}</button>}
+            {page === 'cases' && record?.can_edit && <button className="secondary" onClick={() => setModal({ kind: 'case', record })}>Edit case</button>}
+            {collection && workspace.cases.some(item => collection === 'evidence' ? item.can_upload : item.can_edit) && <button onClick={() => setModal({ kind: collection })}>{actions[collection]}</button>}
           </div></div>
           {page === 'explore' && <Explore cases={workspace.cases} index={searchIndex} />}
           {page === 'overview' && <>
@@ -430,18 +488,21 @@ function App() {
           </>}
           {page === 'cases' && !id && <section className="card"><CaseList cases={workspace.cases} /></section>}
           {page === 'cases' && id && (record ? <>
-            <CaseStory record={record} workspace={workspace} open={setModal} />
-            <div className="case-actions"><a className="button secondary" href={`/api/export?case_id=${id}`}>Export case metadata</a>
-              <button className="secondary danger-text" onClick={() => setModal({ kind: 'delete', record })}>Delete case</button></div>
+            <CaseStory record={record} workspace={workspace} open={setModal} saved={refresh} />
+            {signedIn && <div className="case-actions"><a className="button secondary" href={`/api/export?case_id=${id}`}>Export case metadata</a>
+              {record.can_edit && <button className="secondary danger-text" onClick={() => setModal({ kind: 'delete', record })}>Delete case</button>}</div>}
           </> : <p className="empty">Case not found.</p>)}
-          {collection && <section className="card"><Entries kind={collection} entries={workspace[collection]} cases={workspace.cases} />
-            {!workspace.cases.length && <p className="empty"><a href="#cases">Create a case</a> to add records.</p>}</section>}
-          {page === 'reports' && <section className="card report">
+          {collection && <section className="card"><Entries kind={collection} entries={workspace[collection]} cases={workspace.cases} saved={refresh} />
+            {signedIn && !workspace.cases.length && <p className="empty"><a href="#cases">Create a case</a> to add records.</p>}</section>}
+          {page === 'account' && <AccountPage session={session} changed={accessChanged} />}
+          {page === 'admin' && <Administration session={session} changed={accessChanged} />}
+          {page === 'moderation' && <Moderation session={session} />}
+          {page === 'reports' && signedIn && <section className="card report">
             <h2>Workspace export</h2>
             <p>Download case records, hypotheses, sources, and evidence metadata including SHA-256 hashes. Original file bytes stay in local storage.</p>
             <a className="button" href="/api/export">Download JSON</a>
           </section>}
-          {modal && <RecordDialog modal={modal} workspace={workspace} close={() => setModal(undefined)} saved={refresh} />}
+          {modal && <RecordDialog modal={modal} workspace={workspace} close={() => setModal(undefined)} saved={refresh} administrator={administrator} />}
         </>}
       </main>
     </div>
